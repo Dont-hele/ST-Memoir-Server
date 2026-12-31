@@ -41,9 +41,8 @@ test('SQLite flow, independent jobs, trace, detail-only hit and offline replay',
  const call=makeState(t),run=await setup(call)
  await run('small',text)
  await run('table','<Operations>UPDATE|时空>时间|傍晚</Operations>')
- await run('large','<Storyline><Title>相遇</Title><Action>CREATE</Action><Events>E1</Events><Status>Active</Status><Tag>事件|礼物</Tag><Content>童年往事</Content></Storyline>')
  const state=await call('data')
- assert.deepEqual(state.counts,[1,2,1])
+ assert.deepEqual(state.counts,[1,2,0])
  assert.equal(state.table.时空.时间,'傍晚')
  const r=await call('recall',{query:'银白莲花'})
  assert.match(r.yaml,/银白莲花/)
@@ -88,8 +87,8 @@ test('25 distinct events even with 30 details in the first one',()=>{
  assert.equal(r.chosen.find(e=>e.id==='E1').details.length,30)
  assert.equal(recall({rows,query:'大海'}).chosen.length,0)
 })
-test('synonyms, support for real vectors and story traversal',()=>{
- const rows=[{id:'E1',content:'船长启航',tags:[['人物','船长','主要']],floors:[1]},{id:'T1',events:['E1'],tags:[['事件','海上旅途']],content:'海上旅途'}]
+test('synonyms, support for real vectors and event traversal',()=>{
+ const rows=[{id:'E1',content:'船长启航',tags:[['人物','船长','主要']],floors:[1]},{id:'E2',floors:[2],related:[['E1','起因']],tags:[['事件','海上旅途']],content:'海上旅途'}]
  assert.match(recall({rows,query:'老张',dict:'ALIAS|船长|老张'}).yaml,/船长/)
  assert.match(recall({rows,query:'海上旅途'}).yaml,/船长/)
  assert.match(recall({rows,query:'舵手',qv:[1,0],vectors:{E1:[[1,0],[1,0]]}}).yaml,/船长/)
@@ -123,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.5')
+ assert.equal(r.ver,'0.1.0-alpha.6')
 })
 
 import {createServer} from 'node:http'
@@ -134,22 +133,23 @@ async function until(fn){
 }
 test('local HTTP stream shows a preview before commit, builds multi-vectors and replays offline',async t=>{
  const call=makeState(t),{config}=await call('config')
- const paths=[]
- let release
+ const paths=[],inputs=[]
+ let reply=text,release
  const server=createServer(async(req,res)=>{
   let body=''
   for await(const chunk of req)body+=chunk
   const b=JSON.parse(body)
   paths.push(req.url)
   if(req.url==='/v1/embeddings'){
+   inputs.push(b.input)
    res.setHeader('content-type','application/json')
    res.end(JSON.stringify({data:b.input.map((s,index)=>({index,embedding:s.includes('莲花')?[1,0]:[0,1]}))}))
    return
   }
   res.setHeader('content-type','text/event-stream')
   const frame=content=>'data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n'
-  res.write(frame(text.slice(0,-9)))
-  release=()=>res.end(frame(text.slice(-9))+'data: [DONE]\n\n')
+  res.write(frame(reply.slice(0,-9)))
+  release=()=>res.end(frame(reply.slice(-9))+'data: [DONE]\n\n')
  })
  server.listen(0,'127.0.0.1')
  await new Promise(resolve=>server.once('listening',resolve))
@@ -168,6 +168,19 @@ test('local HTTP stream shows a preview before commit, builds multi-vectors and 
  assert.match(r.yaml,/银白莲花/)
  assert.equal((await call('trial',{opts:{}})).yaml,r.yaml)
  assert.deepEqual(paths,['/v1/chat/completions','/v1/embeddings','/v1/embeddings'])
+ reply=text.replaceAll('银白莲花','黑色枫叶')
+ release=null
+ const redo=await call('start',redoArgs(1,2))
+ await until(()=>release)
+ release()
+ await until(async()=> (await call('log',{id:redo.id})).status==='review')
+ assert.equal(inputs.length,2)
+ await call('applyRedo',{id:redo.id,revision:0})
+ await until(async()=> (await call('status')).index==='向量已就绪')
+ assert.deepEqual(inputs[2],['物品 黑色枫叶','盒盖刻着黑色枫叶和一只鹤。'])
+ assert.match((await call('recall',{query:'黑色枫叶'})).yaml,/黑色枫叶/)
+ await call('undoRedo',{id:redo.id,revision:1})
+ assert.match((await call('recall',{query:'银白莲花'})).yaml,/银白莲花/)
 })
 test('offline demo independent of current chat and real record',async t=>{
  const call=makeState(t)
@@ -181,7 +194,7 @@ test('manual edit, race protection, log clearing and recovery of invalidated rec
  const call=makeState(t),run=await setup(call)
  await run('small',text)
  const previous=(await call('data')).rows[0]
- const edit={id:'E1',previous,tags:previous.tags,content:'改过的内容'}
+ const edit={id:previous.id,previous,tags:previous.tags,content:'改过的内容'}
  await call('edit',edit)
  await assert.rejects(call('edit',edit))
  await call('clearLogs')
@@ -247,13 +260,12 @@ test('clean prompts before dispatch, isolate per card, snapshot output rules, pr
  assert.equal(messages[0].text,example)
  const query=await call('cleanQuery',{scope,messages})
  assert.equal(query.messages[0].text,'前后')
- await call('saveRules',{scope,...saved,global:[],local:[rule('replace','木盒',{replacement:'测试词',stages:['large']})]})
+ await call('saveRules',{scope,...saved,global:[],local:[rule('replace','木盒',{replacement:'测试词',stages:['output']})]})
  await call('repair',{id:job.id,text:'注释<result>'+text+'</result>',fromProvider:true})
  const log=await call('log',{id:job.id})
  assert.equal(log.output,text)
  assert.match(log.originalOutput,/注释/)
- const big=await call('start',{scope,kind:'large',end:2})
- assert.match(big.prompt,/测试词/)
+ await assert.rejects(call('start',{scope,kind:'large',end:2}),/任务类型/)
  assert.match((await call('data')).rows[0].content,/木盒/)
  await assert.rejects(call('recall',{scope,rulesVersion:saved.rulesVersion,query:'前后'}))
 })
@@ -295,7 +307,7 @@ test('named presets independently clean table and summary prompts and keep sourc
  assert.equal(messages[0].text,example)
  assert.match((await call('cleanQuery',{scope,messages})).messages[0].text,/全局/)
  const draft=await call('rules',{scope})
- for(const [stage,expected] of [['table','前<status>晴</status>后'],['small','前后'],['large',example]]){
+ for(const [stage,expected] of [['table','前<status>晴</status>后'],['small','前后']]){
   assert.equal((await call('testRules',{...draft,stage,speaker:'ai',text:example})).text,expected)
  }
 })
@@ -322,8 +334,8 @@ const history=n=>({hashes:Array.from({length:n},(_,i)=>String(i+1))})
 test('custom offsets shift only triggers; 22, 42 and 62 each cover exactly twenty floors',async t=>{
  const call=makeState(t)
  await setup(call)
- assert.deepEqual((await call('config')).config.delay,{table:0,small:0,large:0})
- const period={table:7,small:20,large:40},delay={table:3,small:2,large:1}
+ assert.deepEqual((await call('config')).config.delay,{table:0,small:0})
+ const period={table:7,small:20},delay={table:3,small:2}
  await call('saveSchedule',{period,delay})
  assert.deepEqual((await call('config')).config.delay,delay)
  for(const end of [20,40,60]){
@@ -331,7 +343,6 @@ test('custom offsets shift only triggers; 22, 42 and 62 each cover exactly twent
   const before=await call('sync',history(end+1))
   assert.equal(before.plan.small.trigger,end+2)
   assert.equal(before.plan.small.ready,false)
-  if(end===40)assert.equal(before.plan.large.ready,false)
   const batch={kind:'small',start,end,scheduled:true}
   await assert.rejects(call('start',batch),/触发/)
   const at=await call('sync',history(end+2))
@@ -347,24 +358,20 @@ test('custom offsets shift only triggers; 22, 42 and 62 each cover exactly twent
   const after=await call('status')
   assert.equal(after.until.small,end)
   assert.equal(after.plan.small.trigger,end+22)
-  assert.equal(after.plan.large.ready,end>=40)
  }
 })
 test('no cumulative drift on manual partial batch or period change, offsets are independent',async t=>{
  const call=makeState(t),run=await setup(call)
  await run('small',text)
- const period={small:6,table:4,large:8},delay={small:9,table:0,large:4}
+ const period={small:6,table:4},delay={small:9,table:0}
  await call('saveSchedule',{period,delay})
  const first=await call('sync',history(14))
  assert.equal(first.plan.small.start,3)
  assert.equal(first.plan.small.end,6)
  assert.equal(first.plan.small.ready,false)
  assert.equal(first.plan.table.count,3)
- assert.equal(first.plan.large.count,0)
  const next=await call('sync',history(21))
  assert.equal(next.plan.small.count,2)
- assert.equal(next.plan.large.count,1)
- assert.equal(next.plan.large.ready,false)
  for(const bad of [-1,0.5,null,'2'])await assert.rejects(call('saveSchedule',{period,delay:{...delay,table:bad}}),/顺延/)
  await assert.rejects(call('saveSchedule',{period:{...period,table:0},delay}),/周期/)
  const {config}=await call('config')
@@ -377,22 +384,21 @@ async function progressArgs(call,kind,target){
  const {until,revision,len}=await call('status')
  return {until,revision,len,kind,target}
 }
-test('rewind whole batches and dependent stories, preserve table and allow one undo',async t=>{
+test('rewind whole batches, preserve table and allow one undo',async t=>{
  const call=makeState(t),run=await setup(call)
  await call('sync',history(87))
  for(const end of [20,40,60,80])await run('small',text.replace('1-2',(end-19)+'-'+end),end)
  await run('table','<Operations>UPDATE|时空>时间|傍晚</Operations>',80)
- await run('large','<Storyline><Title>相遇</Title><Action>CREATE</Action><Events>E1,E4</Events><Status>Active</Status><Tag>事件|礼物</Tag><Content>故事</Content></Storyline>',80)
  const before=await call('data')
  const args=await progressArgs(call,'small',70)
  const preview=await call('previewProgress',args)
  assert.equal(preview.target,60)
- assert.deepEqual(preview.effects,{small:1,large:1})
+ assert.deepEqual(preview.effects,{small:1})
  assert.deepEqual((await call('data')).rows,before.rows)
  await assert.rejects(call('setProgress',{...args,confirmed:70}),/确认/)
  await call('setProgress',{...args,confirmed:60})
  const status=await call('status')
- assert.deepEqual(status.until,{small:60,large:0,table:80})
+ assert.deepEqual(status.until,{small:60,table:80})
  assert.equal(status.plan.small.start,61)
  assert.equal(status.canUndo,true)
  assert.deepEqual(status.covered,[[1,60]])
@@ -413,10 +419,9 @@ test('skips are never summary coverage, even after the next batch or a fork',asy
  await run('small',text.replace('1-2','41-60'),60)
  const state=await call('status')
  assert.deepEqual(state.covered,[[1,20],[41,60]])
- assert.equal(state.plan.large.blocked,true)
  assert.equal(state.canUndo,false)
  await assert.rejects(call('undoProgress',await progressArgs(call)))
- await assert.rejects(call('start',{kind:'large',end:60}),/小总结/)
+ await assert.rejects(call('start',{kind:'large',end:60}),/任务类型/)
  const forked=await call('sync',{chat:'b',...history(60),parent:'A'})
  assert.deepEqual(forked.covered,state.covered)
  assert.deepEqual((await call('recall',{query:'木盒'})).covered,state.covered)
@@ -429,12 +434,12 @@ test('reject concurrent and invalid progress edits, restore table snapshot after
  await setup(call)
  const args=await progressArgs(call,'table',0)
  for(const n of [-1,3,1.2,null])await assert.rejects(call('previewProgress',{...args,target:n}),/整数/)
- await assert.rejects(call('previewProgress',{...args,kind:'large',target:1}),/超过小总结/)
+ await assert.rejects(call('previewProgress',{...args,kind:'large',target:1}),/整数/)
  const job=await call('start',{kind:'table',end:2})
  await assert.rejects(call('previewProgress',{...args,target:1}),/执行/)
  await call('repair',{id:job.id,text:'<Operations>UPDATE|时空>时间|傍晚</Operations>'})
  await assert.rejects(call('previewProgress',args),/进度/)
- const value={时空:{时间:'清晨'}}
+ const value={时空:{时间:'清晨'},剧情追踪:{}}
  await call('table',{value,previous:(await call('data')).table})
  const change=await progressArgs(call,'table',0)
  assert.equal((await call('previewProgress',change)).effects.manual,1)
@@ -442,4 +447,103 @@ test('reject concurrent and invalid progress edits, restore table snapshot after
  assert.deepEqual((await call('data')).table,empty())
  await call('undoProgress',await progressArgs(call))
  assert.deepEqual((await call('data')).table,value)
+})
+
+const redoArgs=(start,end,revision=0)=>({
+ kind:'small',redo:true,start,end,revision,
+ messages:Array.from({length:end-start+1},(_,i)=>({floor:start+i,speaker:'ai',text:'素材'+(start+i)}))
+})
+const thing=(source,content,link)=>'<Thing><Floor>'+source+'</Floor><Tag>事件|旅途</Tag><Content>'+content+'</Content>'+(link?'<Related>'+link+'|起因</Related>':'')+'</Thing>'
+const memory=(...items)=>'<Memory>'+items.join('')+'</Memory>'
+test('track active plots in table only, remove resolved plots, never schedule a third task',async t=>{
+ const call=makeState(t),run=await setup(call)
+ const {config}=await call('config')
+ assert.deepEqual(Object.keys(config.assign).sort(),['small','table'])
+ await call('sync',history(130))
+ const job=await call('start',{kind:'table',end:10})
+ assert.match(job.prompt,/剧情追踪>线名>当前进展/)
+ await call('repair',{id:job.id,text:'<Operations>INSERT|剧情追踪>寻人>未决事项|松烟失踪</Operations>'})
+ const s=await call('status')
+ assert.equal(s.counts[2],1)
+ assert.deepEqual(Object.keys(s.plan),['table','small'])
+ const out=await call('recall',{query:'松烟'})
+ assert.match(out.table,/松烟失踪/)
+ assert.equal(out.yaml,'')
+ await run('table','<Operations>ARCHIVE|剧情追踪>寻人</Operations>',20)
+ assert.equal((await call('status')).counts[2],0)
+ assert.throws(()=>parse('<Storyline></Storyline>','large'))
+})
+test('redo middle range, no future leakage, review updates references and one undo restores originals',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await call('sync',history(107))
+ await run('small',memory(thing('1-60','从前')),60)
+ await run('small',memory(thing('61-69','旧线索'),thing('70-80','保留的线索')),80)
+ const [past,a,b]=(await call('data')).rows
+ await run('small',memory(thing('81-90','后文',a.id),thing('91-100','结局',b.id)),100)
+ await run('table','<Operations>UPDATE|剧情追踪>寻人>当前进展|已经出发</Operations>',100)
+ await call('saveSchedule',{period:{table:9,small:13},delay:{table:0,small:1}})
+ const orig=await call('data')
+ await call('recall',{query:'旧线索'})
+ await assert.rejects(call('start',redoArgs(61,79)),/批次/)
+ await assert.rejects(call('start',{...redoArgs(61,80),messages:[]}),/完整/)
+ const job=await call('start',redoArgs(61,80))
+ assert.match(job.prompt,/从前/)
+ assert.doesNotMatch(job.prompt,/旧线索|后文|结局|已经出发/)
+ await assert.rejects(call('repair',{id:job.id,text:memory(thing('61-78','不完整'))}),/覆盖/)
+ await assert.rejects(call('repair',{id:job.id,text:memory(thing('61-80','引用自己',a.id))}),/引用/)
+ assert.deepEqual((await call('data')).rows,orig.rows)
+ await call('repair',{id:job.id,text:memory(thing('61-69','新线索',past.id),thing('70-80','保留的线索'))})
+ const review=await call('log',{id:job.id})
+ assert.equal(review.status,'review')
+ assert.deepEqual(Object.keys(review.review.targets),[a.id])
+ const newId=review.review.after[0].id
+ assert.deepEqual((await call('data')).rows,orig.rows)
+ const args={id:job.id,revision:0}
+ await assert.rejects(call('applyRedo',args),/选择/)
+ await assert.rejects(call('applyRedo',{...args,links:{[a.id]:past.id}}),/选择/)
+ assert.ok(await call('record'))
+ await call('applyRedo',{...args,links:{[a.id]:newId}})
+ assert.equal(await call('record'),null)
+ await assert.rejects(call('applyRedo',args))
+ const next=await call('data')
+ assert.deepEqual(next.rows[0],past)
+ assert.deepEqual(next.rows[2],b)
+ assert.deepEqual(next.rows[3],{...orig.rows[3],related:[[newId,'起因']]})
+ assert.deepEqual(next.rows[4],orig.rows[4])
+ for(const key of ['table','covered','until','counts'])assert.deepEqual(next[key],orig[key])
+ assert.match((await call('recall',{query:'旅途 新线索'})).yaml,/新线索/)
+ assert.equal((await call('status')).plan.small.start,101)
+ await call('undoRedo',{id:job.id,revision:next.revision})
+ assert.deepEqual((await call('data')).rows,orig.rows)
+ await assert.rejects(call('undoRedo',{id:job.id,revision:2}))
+})
+test('redo handles different slice counts, clears removed details and protects stale reviews',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ await call('sync',history(4))
+ const [old]=(await call('data')).rows
+ await run('small',memory(thing('3-4','后来的事',old.id)),4)
+ const output=memory(thing('1','春天'),thing('2','夏天'))
+ const make=async()=>{
+  const {id}=await call('start',redoArgs(1,2))
+  await call('repair',{id,text:output})
+  return {id,revision:0,links:{[old.id]:null}}
+ }
+ const first=await make()
+ await call('discardRedo',first)
+ await assert.rejects(call('applyRedo',first))
+ assert.equal((await call('data')).rows.length,4)
+ const stale=await make()
+ const ok=await make()
+ await call('applyRedo',ok)
+ const data=await call('data')
+ assert.deepEqual(data.rows.map(r=>r.content),['春天','夏天','后来的事'])
+ assert.deepEqual(data.rows[2].related,[])
+ await assert.rejects(call('applyRedo',stale))
+ await call('sync',history(6))
+ const newJob=await call('start',redoArgs(1,2,data.revision))
+ await call('repair',{id:newJob.id,text})
+ await run('small',memory(thing('5-6','结尾')),6)
+ await assert.rejects(call('applyRedo',{id:newJob.id,revision:data.revision}),/进度/)
+ assert.equal((await call('data')).undoRedo,null)
 })

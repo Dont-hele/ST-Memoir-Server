@@ -1,5 +1,5 @@
 import {yaml,lines,split} from './protocol.mjs'
-export const weights={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
+export const weights={D:[25,30,25,20],E:[25,20,35,20]}
 export function vectorText(row){return [row.tags.map(tag=>tag.join(' ')).join('\n'),row.content]}
 const uniq=a=>[...new Set(a)], clean=t=>t.normalize('NFKC').toLowerCase().replace(/[一二三四五六七八九十]+(?=楼)/g, n=>{const x='零一二三四五六七八九';if(!/^([一二三四五六七八九]?十)?[一二三四五六七八九]?$/.test(n))return n;const [a,b]=n.split('十');return String(b==null?x.indexOf(a):(x.indexOf(a)||1)*10+x.indexOf(b))})
 function words(t){
@@ -127,7 +127,6 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
    link(r.id,dest,Math.min(1,w+(intent.test(why)?.08:0)));link(dest,r.id,.8)
   }
   if(r.parent){link(r.id,r.parent,.9);link(r.parent,r.id,.65)}
-  for(const id of r.events||[]){link(r.id,id,.60);link(id,r.id,.75)}
   for(const [k,...v] of r.tags){
    if(['人物','时间','氛围','天气'].includes(k))continue
    for(const name of v.at(-1).split(/[,，]/)){

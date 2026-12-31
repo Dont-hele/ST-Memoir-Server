@@ -1,6 +1,6 @@
 import {Worker,workerData,parentPort} from 'node:worker_threads'
 
-const stages=['table','small','large','query','output']
+const stages=['table','small','query','output']
 const sources=['user','ai']
 export function validateRules(rows){
  if(!Array.isArray(rows)||rows.length>100)throw Error('每组最多 100 条正则')
