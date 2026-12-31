@@ -219,6 +219,7 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
   if(c.details.length)out.细节=c.details.map(d=>d.content)
   c.out=out;chosen.push(c);for(const f of c.item.floors)covered.add(f)
  }
+ for(const e of pool)e.reason=e.deduction===101?'同批重复':e.final<min?(e.deduction?'相似度扣分后低于阈值':'低于事件阈值'):'超过事件上限'
  const order=new Map(rows.map((r,i)=>[r.id,i]))
  const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0]||order.get(a.id)-order.get(b.id))
  // Undated memories keep their floor slots. Sort the dated slots by story date and clock.
@@ -229,5 +230,12 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
  const dated=chronological.filter(e=>numDate(e.item)).sort((a,b)=>stamp(a.item)-stamp(b.item))
  let cursor=0
  chronological.forEach((e,i)=>{if(numDate(e.item))chronological[i]=dated[cursor++]})
- return {query,stats,expanded,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,skipped:[...skipped,...pool].slice(0,100),yaml:chosen.length?yaml(chronological.map(c=>c.out)):'',channels:first.filter(s=>s.score>0).sort((a,b)=>b.score-a.score).slice(0,100)}
+ const selected=new Set(chosen.flatMap(c=>[c.id,...c.details.map(d=>d.id)]))
+ const candidates=first.filter(s=>s.score>0).sort((a,b)=>b.score-a.score)
+ const scoresByChannel=candidates.slice(0,100).map(s=>{
+  const row=rows[s.i],parent=events.get(row.parent||s.id)
+  const reason=selected.has(s.id)?'入选':!row.parent?parent?.reason:Math.max(s.direct,s.prf)-s.penalty<(opts.detail??46)?'低于细节阈值':!parent?.out?'所属事件落选':'同事件细节重复'
+  return {...s,reason,content:row.content.slice(0,120),parent:row.parent}
+ })
+ return {query,stats,expanded,candidateCount:candidates.length,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,skipped:[...skipped,...pool].slice(0,100),yaml:chosen.length?yaml(chronological.map(c=>c.out)):'',channels:scoresByChannel}
 }

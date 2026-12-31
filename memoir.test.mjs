@@ -5,14 +5,14 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {rpc} from './store.mjs'
 import {parse,change,empty} from './protocol.mjs'
-import {decode,request} from './providers.mjs'
+import {decode,request,nativeBody,nativeTask} from './providers.mjs'
 import {recall} from './recall.mjs'
 import {init,exit} from './index.mjs'
 const text='<Memory><Thing><Floor>1-2</Floor><Tag>人物|小林|主要\n物品|木盒</Tag><Content>小林把木盒交给姐姐。</Content><Detail><Tag>物品|银白莲花</Tag><Content>盒盖刻着银白莲花和一只鹤。</Content></Detail><Detail><Tag>天气|大雾</Tag><Content>当晚雾很大。</Content></Detail></Thing></Memory>'
 const makeState=t=>{
  const root=mkdtempSync(join(tmpdir(),'memoir-'))
  t.after(()=>rmSync(root,{recursive:true,force:true}))
- return (action,data={})=>rpc(root,{action,chat:'a',...data},true)
+ return Object.assign((action,data={})=>rpc(root,{action,chat:'a',...data},true),{root})
 }
 async function setup(call){
  const {config}=await call('config')
@@ -118,11 +118,11 @@ test('API keys are not returned and changing host never reuses secret',async t=>
 test('worker bridge and auth-scoped storage',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'memoir-worker-'));t.after(async()=>{await exit();rmSync(dir,{recursive:true,force:true})})
  let post
- await init({post:(route,fn)=>{assert.equal(route,'/rpc');post=fn}})
+ await init({post:(route,fn)=>{if(route==='/rpc')post=fn}})
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.12')
+ assert.equal(r.ver,'0.1.0-alpha.13')
 })
 
 import {createServer} from 'node:http'
@@ -159,7 +159,18 @@ test('local HTTP stream shows a preview before commit, builds multi-vectors and 
  config.assign={small:'g',embedding:'v'}
  await call('save',{config})
  await call('sync',{hashes:['one','two']})
- const {id}=await call('start',{kind:'small',end:2,messages:[]})
+ async function start(input){
+  const job=await call('start',input)
+  const b=nativeBody(call.root,job.native.ticket,job.native.args)
+  const consume=async()=>{
+   const res=await fetch(b.custom_url+'/chat/completions',{method:'POST',body:JSON.stringify(b)})
+   const data=await decode(res,text=>void call('progress',{id:job.id,text}))
+   await call('repair',{id:job.id,text:data.output,fromProvider:true})
+  }
+  void consume()
+  return job
+ }
+ const {id}=await start({kind:'small',end:2,messages:[]})
  await until(async()=> (await call('log',{id})).preview.length===1)
  assert.equal((await call('status')).until.small,0)
  release()
@@ -170,7 +181,7 @@ test('local HTTP stream shows a preview before commit, builds multi-vectors and 
  assert.deepEqual(paths,['/v1/chat/completions','/v1/embeddings','/v1/embeddings'])
  reply=text.replaceAll('银白莲花','黑色枫叶')
  release=null
- const redo=await call('start',redoArgs(1,2))
+ const redo=await start(redoArgs(1,2))
  await until(()=>release)
  release()
  await until(async()=> (await call('log',{id:redo.id})).status==='review')
@@ -464,7 +475,7 @@ test('track active plots in table only, remove resolved plots, never schedule a 
  assert.deepEqual(Object.keys(config.assign).sort(),['small','table'])
  await call('sync',history(130))
  const job=await call('start',{kind:'table',end:10})
- assert.match(job.prompt,/剧情追踪>线名>当前进展/)
+ assert.match(job.prompt,/剧情追踪>线名>字段/)
  await call('repair',{id:job.id,text:'<Operations>INSERT|剧情追踪>寻人>未决事项|松烟失踪</Operations>'})
  const s=await call('status')
  assert.equal(s.counts[2],1)
@@ -697,7 +708,7 @@ test('builtins remain read only, independent selectors, stale writes, custom tas
  const first=await read()
  const builtin=first.builtins.find(p=>p.id==='natural')
  assert.equal(first.active.small,'natural')
- assert.match(builtin.text,/不预设 Thing 数量/)
+ assert.match(builtin.text,/不预设数量/)
  assert.match(builtin.text,/80 个汉字/)
  const custom={id:'p1',task:'small',name:'个人小总结',text:'只记录事件 {{start}} 至 {{end}}'}
  for(const bad of [{id:'classic'},{name:builtin.name},{task:'invalid'},{text:'  '}]){
@@ -718,7 +729,7 @@ test('builtins remain read only, independent selectors, stale writes, custom tas
  assert.equal((await call('log',{id:s.id})).planName,'个人小总结')
  await call('repair',{id:s.id,text})
  const table=await call('start',{kind:'table',end:2,messages:[]})
- assert.match(table.prompt,/^根据指定楼层增量更新表格/)
+ assert.match(table.prompt,/【增量填表】/)
  await call('repair',{id:table.id,text:'<Operations>NOOP</Operations>'})
  await call('savePromptPlans',{...after,active:first.active,custom:[]})
  const redo=await call('start',redoArgs(1,2))
@@ -838,7 +849,7 @@ test('health reports missing model, duplicate event, uncovered hidden floors and
  const r=await call('health',{owned:[3]})
  assert.equal(r.covered,2)
  assert.equal(r.events,2)
- for(const issue of ['疑似重复事件','拾忆隐藏了未覆盖内容','向量化 未就绪','记忆表格为空'])assert.ok(r.notes.some(x=>x.title===issue))
+ for(const issue of ['疑似重复事件','拾忆隐藏范围超出进度','向量化 未就绪','记忆表格为空'])assert.ok(r.notes.some(x=>x.title===issue))
  assert.equal((await call('data')).rows.length,2)
 })
 
@@ -1076,4 +1087,106 @@ test('a partial out-of-order embedding response commits intact pairs only',async
  assert.deepEqual(requests.map(x=>x.length),[6,2])
  assert.deepEqual(requests[1],requests[0].slice(2,4))
  assert.equal((await call('status')).index,'向量已就绪')
+})
+
+test('native dispatch isolates users, does not return credentials, limits retries and keeps plugin tools',()=>{
+ const config={kind:'openai',url:'https://example.org/v1',model:'model',key:'private-value',headers:{'X-Test':'private-header'},retries:1,temperature:0}
+ const task=nativeTask('root',config,[{role:'user',content:'送信'}],'job')
+ assert.doesNotMatch(JSON.stringify(task),/private-|example.org/)
+ const tools=[{type:'function',function:{name:'submit_story_output'}}]
+ assert.throws(()=>nativeBody('other',task.ticket,task.args))
+ const request=nativeBody('root',task.ticket,{...task.args,tools,tool_choice:'auto',custom_url:'https://other.test',reverse_proxy:'https://other.test',stream:false})
+ assert.equal(request.custom_url,config.url)
+ assert.equal(request.reverse_proxy,undefined)
+ assert.equal(request.temperature,0)
+ assert.equal(request.stream,false)
+ assert.deepEqual(request.tools,tools)
+ assert.equal(request.tool_choice,'auto')
+ assert.equal(JSON.parse(request.custom_include_headers).Authorization,'Bearer private-value')
+ nativeBody('root',task.ticket,task.args)
+ assert.throws(()=>nativeBody('root',task.ticket,task.args))
+})
+
+test('edited stage checks locked paths and original categories before committing only the edited table',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const {config}=await call('config')
+ config.locks=['剧情追踪>送信>未决事项']
+ await call('save',{config})
+ const old=empty()
+ old.剧情追踪.送信={未决事项:'信件去向'}
+ await call('table',{previous:empty(),value:old})
+ const {id}=await call('start',{kind:'table',sandbox:true,end:2,messages:rawInputs([1,2])})
+ await call('repair',{id,text:'<Operations>INSERT|时空>地点|南城\nUPDATE|剧情追踪>送信>未决事项|改动</Operations>'})
+ const {staged}=await call('log',{id})
+ assert.equal(staged.after.剧情追踪.送信.悬而未决,'信件去向')
+ for(const edited of [{...staged.after,剧情追踪:{}},{...staged.after,新分类:{}},{...staged.after,时空:{constructor:'x'}},null]){
+  await assert.rejects(call('acceptTest',{id,edited}))
+ }
+ assert.equal((await call('status')).until.table,0)
+ staged.after.时空.地点='北城'
+ await call('acceptTest',{id,edited:staged.after})
+ const state=await call('data')
+ assert.deepEqual(state.table,staged.after)
+ assert.equal(state.rows.length,0)
+ assert.equal(state.until.table,2)
+ assert.match((await call('recall',{query:''})).table,/北城/)
+})
+test('edited summary validates links, keeps provenance, and manual queries leave real history intact',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const {id}=await call('start',{kind:'small',sandbox:true,end:2,messages:rawInputs([1,2])})
+ await call('repair',{id,text})
+ await assert.rejects(call('acceptTest',{id,edited:text.replace('</Thing>','<Related>Eabc|前因</Related></Thing>')}),/引用/)
+ assert.equal((await call('data')).rows.length,0)
+ await call('acceptTest',{id,edited:text.replaceAll('银白莲花','青铜梅花')})
+ const rows=(await call('data')).rows
+ assert.deepEqual(rows[1].floors,[1,2])
+ assert.equal(rows[1].tags[0][1],'青铜梅花')
+ const first=await call('manualRecall',{query:'青铜梅花'})
+ assert.match(first.yaml,/青铜梅花/)
+ assert.equal(await call('record'),null)
+ await call('recall',{query:'小林'})
+ const saved=await call('record')
+ const second=await call('manualRecall',{replay:true,query:'青铜梅花',opts:{min:100}})
+ assert.ok(second.channels.some(x=>x.reason))
+ assert.deepEqual(await call('record'),saved)
+ await assert.rejects(call('manualRecall',{replay:true,query:'其他'}))
+ await assert.rejects(call('manualRecall',{query:' '}))
+})
+
+test('full tables never call embeddings and manual reranking reuses a cached vector without changing production stats',async t=>{
+ const calls=[]
+ const server=createServer(async(req,res)=>{
+  let raw=''
+  for await(const chunk of req)raw+=chunk
+  const {input}=JSON.parse(raw)
+  calls.push(input)
+  res.end(JSON.stringify({data:input.map((_,index)=>({index,embedding:[1,0]}))}))
+ })
+ server.listen(0,'127.0.0.1')
+ await new Promise(r=>server.once('listening',r))
+ t.after(()=>{server.closeAllConnections();server.close()})
+ const call=makeState(t),run=await setup(call)
+ const {config}=await call('config')
+ config.profiles.push({id:'v',kind:'embed',model:'v',url:'http://127.0.0.1:'+server.address().port,queryPrefix:'查 '})
+ config.assign.embedding='v'
+ await call('save',{config})
+ const {id}=await call('start',{kind:'table',sandbox:true,end:2,messages:rawInputs([1,2])})
+ await call('repair',{id,text:'<Operations>INSERT|时空>地点|偏殿</Operations>'})
+ await call('acceptTest',{id})
+ assert.equal((await call('recall',{query:''})).yaml,'')
+ assert.equal(calls.length,0)
+ await run('small',text)
+ await until(async()=>!(await call('vectorStatus')).busy)
+ assert.equal(calls.length,1)
+ assert.ok(!JSON.stringify(calls).includes('偏殿'))
+ const r=await call('manualRecall',{query:'莲花'})
+ assert.ok(r.vector)
+ assert.deepEqual(calls[1],['查 莲花'])
+ await call('manualRecall',{replay:true,query:'莲花',opts:{min:20}})
+ assert.equal(calls.length,2)
+ assert.equal(await call('record'),null)
+ await call('recall',{query:'小林'})
+ assert.equal((await call('record')).stats[0].n,1)
 })

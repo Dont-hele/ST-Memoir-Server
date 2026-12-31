@@ -1,4 +1,4 @@
-import {setTimeout as wait} from 'node:timers/promises'
+import {randomUUID} from 'node:crypto'
 export function base(c){
  const u=new URL(c.url)
  if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw Error('请填写有效 API 根地址，不带参数或密钥')
@@ -76,15 +76,6 @@ export async function decode(res,progress){
  if(!output.trim())throw Error('模型返回空响应')
  return {output,usage}
 }
-export async function generate(c,prompt,progress){
- for(let attempt=0;;attempt++){
-  try{return await decode(await post(c,request(c,prompt)),s=>progress(s,attempt))}
-  catch(e){
-   if(e.retry===false||attempt>=Math.min(3,c.retries??0))throw e
-   await wait(c.retryDelay==null?[3000,10000,30000][attempt]:c.retryDelay*1000)
-  }
- }
-}
 export async function embed(c,inputs,allowPartial=false){
  const body={model:c.model,input:inputs}
  if(c.dimensions)body.dimensions=c.dimensions
@@ -138,4 +129,52 @@ export async function listModels(c){
  }while(true)
  if(!result.size)throw Error('没有可用模型，可手填 ID')
  return [...result].sort()
+}
+
+// Only the worker holds these short-lived, per-user credentials. The RPC response
+// contains the chat payload and a handle, never a key or private header.
+const routes=new Map()
+export function nativeTask(root,c,messages,id){
+ const source={openai:'custom',gemini:'makersuite',anthropic:'claude'}[c.kind]
+ if(!source)throw Error('不支持的生成协议')
+ const url=base(c),ticket=randomUUID(),retries=c.retries??0
+ const {body}=request(c,messages)
+ const args={chat_completion_source:source,type:'quiet',model:c.model,messages,stream:c.stream!==false,max_tokens:c.max||4096,...sampling({...c,kind:'st'}),use_sysprompt:true}
+ if(c.kind==='openai')Object.assign(args,body)
+ const timer=setTimeout(()=>routes.delete(ticket),1200000)
+ timer.unref()
+ routes.set(ticket,{root,id,c,url,source,left:1+retries,timer})
+ return {ticket,args,retries,retryDelay:c.retryDelay}
+}
+export function releaseTask(root,id){
+ for(const [key,r] of routes)if(r.root===root&&r.id===id){clearTimeout(r.timer);routes.delete(key)}
+}
+// Called only by the internal worker channel, never via /rpc. Routing fields
+// supplied by a browser cannot select another destination or another ST key.
+export function nativeBody(root,ticket,payload){
+ const r=routes.get(ticket)
+ if(!r||r.root!==root)throw Error('本次生成请求已失效')
+ if(!--r.left){clearTimeout(r.timer);routes.delete(ticket)}
+ const {c,url,source}=r
+ if(!Array.isArray(payload?.messages)||!payload.messages.length)throw Error('缺少请求消息')
+ const b={chat_completion_source:source,model:c.model,stream:typeof payload.stream==='boolean'?payload.stream:c.stream!==false,use_sysprompt:true}
+ for(const k of ['messages','temperature','top_p','top_k','frequency_penalty','presence_penalty','max_tokens','max_completion_tokens','tools','tool_choice','stop','seed','reasoning_effort','include_reasoning','json_schema','logit_bias','verbosity']){
+  if(Object.hasOwn(payload,k))b[k]=payload[k]
+ }
+ const extras={...c.body}
+ if(c.kind==='openai'){
+  for(const k of ['tools','tool_choice','messages','model','stream'])delete extras[k]
+  for(const k of ['parallel_tool_calls','response_format','stream_options'])if(Object.hasOwn(payload,k))extras[k]=payload[k]
+  b.custom_url=url
+  // Explicitly keyless ST binding, with Memoir headers supplied only here.
+  b.custom_auth={version:1,auth:{mode:'bearer',required:false},credential:{mode:'legacy-custom',id:null}}
+  b.secret_id=ticket
+  b.custom_include_headers=JSON.stringify({...c.headers,...(c.key?{Authorization:'Bearer '+c.key}:{})})
+  b.custom_include_body=JSON.stringify(extras)
+ }else{
+  b.reverse_proxy=c.kind==='gemini'?url.replace(/\/v1(?:beta)?$/,''):url
+  b.proxy_password=c.kind==='gemini'?encodeURIComponent(c.key):c.key
+  b.additional_parameters={include_headers:JSON.stringify(c.headers||{}),include_body:JSON.stringify(extras)}
+ }
+ return b
 }

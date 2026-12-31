@@ -3,11 +3,11 @@ import {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 'node:crypto'
-import {empty,prompts,parse,change,yaml} from './protocol.mjs'
+import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.mjs'
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
-import {generate,embed,sampling,base,listModels,request} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.12'
+import {nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.13'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -48,6 +48,7 @@ function schema(db){
 const tasks=['table','small']
 const activeFields=fields=>Object.fromEntries(Object.entries(fields||{}).filter(([key])=>key!=='large'))
 function currentConfig(cfg){
+ if(Array.isArray(cfg.locks))cfg.locks=cfg.locks.map(plotPath)
  for(const k of ['period','delay','assign','overrides','extra'])cfg[k]=activeFields(cfg[k])
  if(cfg.options)delete cfg.options.budget
  for(const p of [...(cfg.profiles||[]),...Object.values(cfg.overrides)])if(p&&typeof p==='object'){
@@ -242,7 +243,7 @@ function list(db){
   else if(kind==='small'){
    state.batches.push({start:row.lo,end:row.hi,events:data.filter(r=>!r.parent).map(r=>r.id),details:data.filter(r=>r.parent).length})
    state.rows.push(...data)
-   // Hiding follows committed intervals. Source attribution remains sparse.
+   // Keep actual summary intervals for diagnostics.
    const prev=state.covered.at(-1)
    if(prev&&prev[1]+1===row.lo)prev[1]=row.hi
    else state.covered.push([row.lo,row.hi])
@@ -257,10 +258,10 @@ function list(db){
  // Old plot records remain exportable, outside retrieval and the live table.
  state.legacyStories=[...stories.values()]
  if(!Object.hasOwn(state.table,'剧情追踪'))state.table.剧情追踪={}
+ migratePlots(state.table)
  return state
 }
-// A cursor may be ahead of the actual summaries. A skip marker moves the
-// scheduler only and never authorizes hiding unsummarized chat messages.
+// A skip marker advances the cursor without fabricating summary rows.
 function canUndo(db,revision,until){
  const last=db.get('adjustment',null)
  return !!last&&last.revision===revision&&tasks.every(k=>last.until[k]===until[k])
@@ -317,7 +318,7 @@ function changeProgress(db,b,state,len,revision){
   let added
   if(target>base)added=db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(marker,base+1,target,'null').lastInsertRowid
   db.put('progressBackup',{removed:saved,added})
-  db.put('adjustment',{revision:revision+1,until:list(db).until})
+  db.put('adjustment',{kind:k,revision:revision+1,until:list(db).until})
   invalidate()
  })
  return preview
@@ -435,7 +436,26 @@ async function promptFor(kind,cfg,state,start,end,messages,rows,plan,rawOpening)
  const prompt=plan.messages?sequence.map(m=>'['+m.role+']\n'+m.content).join('\n\n'):sequence[0].content
  return {sequence,prompt,after:input.reduce((n,x)=>n+x.text.length,0)}
 }
-export function commit(db,job,text,cfg){
+function checkedTable(before,value,locks){
+ const record=x=>x&&typeof x==='object'&&!Array.isArray(x)
+ function walk(node,depth){
+  if(depth>12||!record(node))throw Error('请核对表格层级')
+  for(const [key,v] of Object.entries(node)){
+   if(!key.trim()||key!==key.trim()||/[>\r\n]/.test(key)||key in Object.prototype||key.startsWith('__'))throw Error('表格字段无效')
+   if(!depth&&!Object.hasOwn(before,key))throw Error('请保留原表分类')
+   if(!depth||typeof v!=='string')walk(v,depth+1)
+  }
+ }
+ walk(value,0)
+ if(Object.keys(before).some(k=>!Object.hasOwn(value,k)))throw Error('请保留原表分类')
+ migratePlots(value)
+ for(const path of locks){
+  const get=obj=>path.split('>').reduce((v,k)=>v&&Object.hasOwn(v,k)?v[k]:undefined,obj)
+  if(JSON.stringify(get(before))!==JSON.stringify(get(value)))throw Error('禁止修改锁定字段 '+path)
+ }
+ return value
+}
+export function commit(db,job,text,cfg,edited){
  const {kind,start,end,revision}=job
  const parsed=parse(text,kind)
  const state=list(db)
@@ -446,7 +466,9 @@ export function commit(db,job,text,cfg){
  // Opaque graph keys are independent of floors, order and batch size.
  const known=new Set(state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start).map(r=>r.id))
  const next=k=>k+randomBytes(10).toString('hex')
- if(kind==='table')data=change(state.table,parsed.items.flat(),cfg.locks)
+ if(kind==='table'){
+  data=edited===undefined?change(state.table,parsed.items.flat(),cfg.locks):checkedTable(state.table,edited,cfg.locks)
+ }
  if(kind==='small'){
   data=[]
   // Keep sparse provenance separate from the continuous hiding interval.
@@ -593,8 +615,8 @@ function saveLog(db,job){
 }
 function current(db){
  return db.prepare('SELECT * FROM logs ORDER BY at DESC LIMIT 25').all().map(r=>{
-  const job=live.get(r.id)||JSON.parse(r.entry)
-  if(!live.has(r.id)&&job.status==='running')job.status='interrupted'
+  const job=JSON.parse(r.entry)
+  if(job.status==='running')job.status='interrupted'
   return job
  })
 }
@@ -706,20 +728,6 @@ function progress(job,text){
   try{job.preview=parse(text.slice(0,text.lastIndexOf('>')+1),job.kind,true)}catch{}
  }
 }
-async function run(path,job,c,cfg,root,sequence){
- const db=schema(database(path))
- try{
-  const data=await generate(c,sequence,(text,attempt)=>{job.attempt=attempt;progress(job,text)})
-  job.usage=data.usage;job.ms=Date.now()-job.at
-  job.output=await cleanOutput(job,data.output)
-  commit(db,job,job.output,cfg)
-  if(job.kind==='small'&&!job.redo&&!job.sandbox)void build(path,profile(cfg,'embedding',root))
- }catch(e){
-  job.error=e.message;job.status='failed'
-  if(job.revision===db.get('revision',0))saveLog(db,job)
- }finally{live.delete(job.id);db.close()}
-}
-
 function health(db,state,cfg,rules,hidden,em){
  const notes=[]
  const add=(title,detail,level='提醒',view='library')=>notes.push({title,detail,level,view})
@@ -743,11 +751,11 @@ function health(db,state,cfg,rules,hidden,em){
  for(let i=state.first;i<=Math.min(last,state.until.small);i++){
   if(!covered.has(i)&&(!sources||policy[types[sources[i]]]))miss.push(i)
  }
- for(const i of hidden||[])if(!covered.has(i))extra.push(i)
+ for(const i of hidden||[])if(i>state.until.small||i<state.first)extra.push(i)
  const summary=arr=>arr.length+' 楼 · '+arr.slice(0,10).map(n=>'#'+n).join('、')+(arr.length>10?'…':'')
  if(miss.length)add('总结覆盖有空缺',summary(miss)+'，可能是主动跳过或来源设置曾改变','提醒','overview')
  if(bad||tasks.some(k=>state.until[k]>last))add('进度与实际楼层不一致','请核对任务进度','异常','overview')
- if(extra.length)add('拾忆隐藏了未覆盖内容',summary(extra),'异常','overview')
+ if(extra.length)add('拾忆隐藏范围超出进度',summary(extra),'异常','overview')
  if(orphan||incomplete)add('记忆不完整','孤立细节 '+orphan+' 条，正文或标签缺失 '+incomplete+' 条','异常')
  if(refs)add('关联已失效',refs+' 条引用的事件不存在','异常')
  if(dup)add('疑似重复事件',dup+' 条正文相同（忽略空白和标点），请人工复核')
@@ -889,7 +897,7 @@ export async function rpc(root,b,admin){
    ]
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
-  if(action==='config')return {ver,admin,capabilities:['sites','nativeHide','batch','preview','health','scopes'],config:publicConfig(raw),scopes}
+  if(action==='config')return {ver,admin,capabilities:['sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
    const {kind}=b
    if(kind&&!tasks.includes(kind))throw Error('无效任务')
@@ -987,7 +995,7 @@ export async function rpc(root,b,admin){
    const ref=savedSite(raw,p,root)
    const c={...ref,key:open(root,ref.box),max:256,retries:0}
    if(c.kind==='embed')return {text:'成功，向量维度 '+(await embed(c,['test']))[0].length}
-   return {text:(await generate(c,testMessages(getPlan(readPlans(g),'test')),()=>{})).output.slice(0,300)}
+   return {native:nativeTask(root,c,testMessages(getPlan(readPlans(g),'test')),randomUUID())}
   }
   if(typeof b.chat!=='string'||!b.chat)throw Error('请先打开聊天')
   const path=join(root,hash(b.chat)+'.sqlite')
@@ -1015,7 +1023,7 @@ export async function rpc(root,b,admin){
   if(b.revision!=null&&revision!==b.revision)throw Error('聊天已变化，请刷新面板')
   if(action==='archive')return db.get('archive',null)
   if(action==='logs'){
-   return db.prepare("SELECT id,at,entry ->> '$.kind' AS kind,entry ->> '$.redo' AS redo,entry ->> '$.start' AS start,entry ->> '$.end' AS end,entry ->> '$.status' AS status,entry ->> '$.error' AS error,entry ->> '$.model' AS model,entry ->> '$.ms' AS ms FROM logs ORDER BY at DESC LIMIT 25").all().map(j=>({...j,status:j.status==='running'&&!live.has(j.id)?'interrupted':j.status}))
+   return db.prepare("SELECT id,at,entry ->> '$.kind' AS kind,entry ->> '$.redo' AS redo,entry ->> '$.start' AS start,entry ->> '$.end' AS end,entry ->> '$.status' AS status,entry ->> '$.error' AS error,entry ->> '$.model' AS model,entry ->> '$.ms' AS ms FROM logs ORDER BY at DESC LIMIT 25").all().map(j=>({...j,status:j.status==='running'||j.status==='browser'&&Date.now()-j.at>1200000?'interrupted':j.status}))
   }
   if(action==='clearLogs'){
    db.exec("DELETE FROM logs WHERE json_extract(entry,'$.status') NOT IN ('running','browser')")
@@ -1024,16 +1032,17 @@ export async function rpc(root,b,admin){
   if(action==='log'){
    const entry=db.prepare('SELECT entry FROM logs WHERE id=?').get(b.id)
    if(!entry)throw Error('找不到这次任务')
-   const job=live.get(b.id)||JSON.parse(entry.entry)
-   if(!live.has(b.id)&&job.status==='running')job.status='interrupted'
+   const job=JSON.parse(entry.entry)
+   if(job.status==='running')job.status='interrupted'
    if(job.status==='browser'&&Date.now()-job.at>1200000)job.status='interrupted'
    return job
   }
   const state=list(db),len=db.get('hashes',[]).length+state.first-1
   if(action==='health')return health(db,state,cfg,groups,b.owned,admin?profile(cfg,'embedding',root):null)
   if(['previewProgress','setProgress','undoProgress'].includes(action)){
+   const kind=action==='undoProgress'?db.get('adjustment')?.kind:b.kind
    const r=changeProgress(db,b,state,len,revision)
-   if(admin&&action!=='previewProgress')void build(path,profile(cfg,'embedding',root))
+   if(admin&&kind==='small'&&action!=='previewProgress')void build(path,profile(cfg,'embedding',root))
    return r
   }
   if(action==='sync'&&b.resumeIndex&&admin&&state.rows.length)void build(path,profile(cfg,'embedding',root))
@@ -1085,13 +1094,14 @@ export async function rpc(root,b,admin){
    if(!log)throw Error('找不到这次任务')
    if(action==='progress'||action==='fail'){
     if(log.status!=='browser')throw Error('任务已结束')
-    if(action==='fail'){log.status='failed';log.error=log.error||'酒馆连接调用失败，请检查连接配置与模型输出'}
+    if(action==='fail'){releaseTask(root,b.id);log.status='failed';log.error=String(b.error||'酒馆连接调用失败，请检查连接配置与模型输出').slice(0,300)}
     else progress(log,String(b.text))
     saveLog(db,log);return {ok:true}
    }
    if(!tasks.includes(log.kind)||!['failed','browser','interrupted'].includes(log.status))throw Error('不可重复提交')
    try{
-    log.ms=Date.now()-log.at
+    releaseTask(root,b.id)
+    log.usage=b.usage;log.attempt=b.attempt;log.ms=Date.now()-log.at
     log.output=String(b.text)
     if(log.status==='browser'&&b.fromProvider)log.output=await cleanOutput(log,log.output)
     commit(db,log,log.output,cfg)
@@ -1110,7 +1120,13 @@ export async function rpc(root,b,admin){
    if(job.baseHash!==hash([state.until,state.table,db.get('hashes')]))throw Error('试跑后聊天或进度有变化，请重新试跑')
    job.sandbox=false
    delete job.staged
-   commit(db,job,job.output,cfg)
+   if(b.edited!==undefined){
+    if(job.kind==='small'&&typeof b.edited!=='string')throw Error('请填写完整小总结')
+    if(job.kind==='table')job.acceptedTable=b.edited
+    else job.originalOutput??=job.output
+    job.edited=true
+   }
+   commit(db,job,job.kind==='small'?b.edited??job.output:job.output,cfg,b.edited)
    if(admin&&job.kind==='small')void build(path,profile(cfg,'embedding',root))
    return {ok:true}
   }
@@ -1182,11 +1198,10 @@ export async function rpc(root,b,admin){
    }
    const raced=checkStart()
    if(raced)return raced
-   const job={...(sandbox?{sandbox:true,options:{profileId:b.profileId,planId:b.planId,ruleId:b.ruleId},baseHash:hash([state.until,state.table,db.get('hashes')])}:{}),planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
+   const job={...(sandbox?{sandbox:true,options:{profileId:b.profileId,planId:b.planId,ruleId:b.ruleId},baseHash:hash([state.until,state.table,db.get('hashes')])}:{}),planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:'browser',prompt,outputRules:applicable(rows,'output')}
+   const transport=c.kind==='st'?{profile:c.model,max:c.max,stream:c.stream,sampling:sampling(c),retries:c.retries,retryDelay:c.retryDelay}:{native:nativeTask(root,c,sequence,job.id)}
    saveLog(db,job)
-   if(c.kind==='st')return {id:job.id,prompt:job.prompt,messages:sequence,profile:c.model,max:c.max,stream:c.stream,sampling:sampling(c)}
-   live.set(job.id,job);void run(path,job,c,cfg,root,sequence)
-   return {id:job.id}
+   return {id:job.id,prompt:job.prompt,messages:sequence,...transport}
   }
   const em=admin?profile(cfg,'embedding',root):null
   if(action==='build'){
@@ -1202,16 +1217,28 @@ export async function rpc(root,b,admin){
   }
   const saved=db.get('record')
   if(action==='record')return saved?.result||null
-  if(action==='recall'||action==='trial'){
-   const trial=action==='trial',query=trial?saved?.query:b.query
+  if(action==='recall'||action==='trial'||action==='manualRecall'){
+   const started=Date.now(),manual=action==='manualRecall'
+   const trial=action==='trial'||manual&&!!b.replay
+   const source=manual?manualCache.get(path):saved
+   const query=manual?String(b.query??'').trim():trial?source?.query:b.query
+   if(manual&&(!query||query.length>16000))throw Error('请输入 1 至 16000 字的查询')
+   if(manual&&trial&&(!source||source.query!==query||started-source.at>1800000))throw Error('请先用当前查询重新测试')
    if(typeof query!=='string')throw Error('暂无召回记录')
    if(!trial&&!query.trim())return {yaml:'',table:yaml(state.table),until:state.until,covered:state.covered}
    const dict=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
    const identity=hash([state.rows,dict,em&&ns(em)])
-   if(trial&&identity!==saved.identity)throw Error('记忆库或词典已变化，请等待下一次真实召回')
-   let qv=trial?saved.qv:null,warning=''
+   if(trial&&identity!==source.identity)throw Error('记忆库、模型或词典已变化，请重新查询')
+   let qv=trial?source.qv:null,warning=trial?source.warning||'':''
    let vectors=em?vectorCache(db,em,state.rows):{}
-   if(!trial&&Object.keys(vectors).length){
+   const count=Object.keys(vectors).length
+   const version=manual?hash(Object.keys(vectors)):null
+   if(manual&&trial&&source.version!==version)throw Error('向量索引已变化，请重新查询')
+   if(manual&&b.opts!=null&&(typeof b.opts!=='object'||Array.isArray(b.opts)))throw Error('请填写评分配置对象')
+   const opts=manual||trial?{...cfg.options,...b.opts}:{...cfg.options}
+   delete opts.budget
+   checkOptions(opts)
+   if(!trial&&count){
     try{qv=(await embed({...em,signal:AbortSignal.timeout(10000)},[(em.queryPrefix||'')+query]))[0]}
     catch{warning='向量服务失败，本轮使用关键词和结构化检索'}
    }
@@ -1219,12 +1246,18 @@ export async function rpc(root,b,admin){
    if(!qv)vectors={}
    if(revision!==db.get('revision',0))throw Error('聊天已改变')
    const statKey='stats:'+(em?ns(em):'off')
-   const history=trial?saved.history:db.get(statKey,{})
-   const opts=trial?{...cfg.options,...b.opts}:cfg.options
-   delete opts.budget
-   checkOptions(opts)
+   const history=trial?source.history:db.get(statKey,{})
    const r=recall({rows:state.rows,query,dict,vectors,qv,opts,history})
    const result={...r,warning,at:Date.now(),table:yaml(state.table),until:state.until,opts}
+   if(manual){
+    if(!trial){
+     manualCache.delete(path)
+     if(manualCache.size>=32)manualCache.delete(manualCache.keys().next().value)
+     manualCache.set(path,{at:started,query,identity,version,qv,history,warning})
+    }
+    const details=state.rows.filter(x=>x.parent).length
+    return {...r,warning,opts,ms:Date.now()-started,vector:!!qv,count,details,events:state.rows.length-details}
+   }
    if(!trial)db.tx(()=>{
     db.put(statKey,r.stats)
     db.put('record',{result,identity,query,qv,history})
