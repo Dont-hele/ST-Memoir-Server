@@ -1,4 +1,4 @@
-import {sourcePolicies,presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
+import {queryOptions,prepareQuery,sourcePolicies,presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
@@ -6,7 +6,7 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,floors,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.7'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.8'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -498,7 +498,8 @@ export async function rpc(root,b,admin){
   })
   const groups=readRules(),rulesVersion=hash(groups)
   const rows=resolveRules(groups),policies=sourcePolicies(groups)
-  if(action==='rules')return {...groups,rulesVersion}
+  const queryOpts=queryOptions(groups)
+  if(action==='rules')return {...groups,rulesVersion,supportsSummary:true}
   if(action==='saveRules'){
    if(b.rulesVersion!==rulesVersion)throw Error('规则在别处修改过，请重新打开')
    const global=validateRules(b.global),local=validateRules(b.local)
@@ -523,11 +524,24 @@ export async function rpc(root,b,admin){
    if(!['user','ai'].includes(b.speaker)||typeof b.text!=='string'||b.text.length>200000)throw Error('请检查测试来源或缩短样本')
    if(sourcePolicies(config)[b.stage]?.[b.speaker]===false)return {excluded:true,text:'',steps:[]}
    const speaker=b.stage==='output'?undefined:b.speaker
+   if(b.stage==='query'&&!b.edited){
+    const opts=queryOptions(config)
+    if(!opts[speaker+'Count'])return {excluded:true,text:'',steps:[]}
+    return (await prepareQuery(draft,opts,[{speaker,text:b.text}]))[0]
+   }
    return (await transform(draft,b.stage,[{speaker,text:b.text}]))[0]
   }
   if(action==='cleanQuery'){
    if(b.rulesVersion&&b.rulesVersion!==rulesVersion)throw Error('正则已改变，请重试')
-   return {messages:await cleanInputs(rows,'query',b.messages.filter(m=>policies.query[m.source||m.speaker]))}
+   const left={user:queryOpts.userCount,ai:queryOpts.aiCount},items=[]
+   for(let i=b.messages.length-1;i>=0;i--){
+    const m=b.messages[i],source=m.source||m.speaker,speaker=source==='user'?'user':'ai'
+    if(policies.query[source]!==true||!left[speaker]||!m.text.trim())continue
+    left[speaker]--
+    items.unshift({...m,speaker})
+   }
+   const cleaned=await prepareQuery(rows,queryOpts,items)
+   return {messages:items.map((m,i)=>({...m,text:cleaned[i].text}))}
   }
   if(action==='recall'&&((b.rulesVersion&&b.rulesVersion!==rulesVersion)||(!b.rulesVersion&&applicable(rows,'query').length)))throw Error('正则规则已变化，请重新生成')
   if(action==='demo'){
@@ -619,7 +633,7 @@ export async function rpc(root,b,admin){
   const state=list(db),len=db.get('hashes',[]).length+state.first-1
   if(['previewProgress','setProgress','undoProgress'].includes(action))return changeProgress(db,b,state,len,revision)
   const summary={first:state.first,until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:!!applicable(rows,'query').length}
+  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
   if(action==='applyRedo'||action==='undoRedo'||action==='discardRedo'){
    const result=finishRedo(db,b,state,revision)
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))
@@ -746,6 +760,7 @@ export async function rpc(root,b,admin){
   if(action==='recall'||action==='trial'){
    const trial=action==='trial',query=trial?saved?.query:b.query
    if(typeof query!=='string')throw Error('暂无召回记录')
+   if(!trial&&!query.trim())return {yaml:'',table:yaml(state.table),until:state.until,covered:state.covered}
    const dict=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
    const identity=hash([state.rows,dict,em&&ns(em)])
    if(trial&&identity!==saved.identity)throw Error('记忆库或词典已变化，请等待下一次真实召回')

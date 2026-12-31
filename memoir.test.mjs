@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.7')
+ assert.equal(r.ver,'0.1.0-alpha.8')
 })
 
 import {createServer} from 'node:http'
@@ -305,6 +305,9 @@ test('named presets independently clean table and summary prompts and keep sourc
  assert.doesNotMatch(small.prompt,/题外话|status|尾注/)
  assert.match(small.prompt,/用户原文/)
  assert.equal(messages[0].text,example)
+ assert.equal((await call('cleanQuery',{scope,messages})).messages[0].text,'') // replacement alone cannot extract an AI summary
+ const before=await call('rules',{scope})
+ await call('saveRules',{scope,...before,bindings:{...before.bindings,summaryRegex:{pattern:keep.pattern,flags:'g'}}})
  assert.match((await call('cleanQuery',{scope,messages})).messages[0].text,/全局/)
  const draft=await call('rules',{scope})
  for(const [stage,expected] of [['table','前<status>晴</status>后'],['small','前后']]){
@@ -326,7 +329,7 @@ test('card bindings override global, survive rename and protect against dangling
  await call('saveRules',{...draft,scope:other,localBindings:{query:'off'}})
  assert.equal((await read(scope)).presets[1].name,'改名')
  assert.equal(await query(scope),'前<status>晴</status>后')
- assert.equal(await query(other),example)
+ assert.equal(await query(other),'') // disabled AI extraction must not forward the raw message
  await call('saveRules',{...await read(scope),scope,presets:presets.slice(0,1),localBindings:{}})
  assert.equal(await query(scope),'前后')
 })
@@ -637,4 +640,53 @@ test('migrate compressed floors once and preserve source gaps, branch and edit b
  assert.equal(shorter.until.small,-1)
  assert.equal((await call('data',{chat:'branch'})).rows.length,3)
  await assert.rejects(call('sync',history(5)),/更新/)
+})
+
+test('query regex runs on the original AI copy, applies exclusions and falls back per message only',async t=>{
+ const call=makeState(t),scope='g:story/'
+ await setup(call)
+ const global=[rule('remove','<!--[\\s\\S]*?-->',{sources:['user','ai']})]
+ const bindings={summaryRegex:{pattern:'【摘】([\\s\\S]*?)【止】',flags:'g'},small:'p2',aiCount:3}
+ const draft={...await call('rules',{scope}),scope,presets,global,bindings,localBindings:{small:'p1',bodyFallback:true}}
+ await call('saveRules',draft)
+ const messages=[
+  {speaker:'user',text:'不应出现'},
+  {speaker:'ai',text:'旧摘要【摘】过时【止】'},
+  {speaker:'ai',text:example+'【摘】夜爬<!--草稿-->【止】\n【摘】十二楼【止】'},
+  {speaker:'ai',text:example+'【摘】  <!--注释--> 【止】'},
+  {speaker:'ai',text:'禁止泄露原文'},
+  {speaker:'user',text:'谁？<!--注释-->'},
+ ]
+ const query=async scope=>(await call('cleanQuery',{scope,messages})).messages.map(m=>m.text)
+ assert.deepEqual(await query(scope),['夜爬\n十二楼','前后','','谁？'])
+ assert.deepEqual(await query('c:other/'),['夜爬\n十二楼','','','谁？'])
+ const test=i=>call('testRules',{...draft,stage:'query',...messages[i]})
+ assert.equal((await test(2)).via,'AI 摘要')
+ assert.equal((await test(3)).via,'小总结正文')
+ assert.equal((await test(4)).via,'跳过')
+ const saved=await call('rules',{scope})
+ await call('saveRules',{...saved,scope,localBindings:{query:'p1',bodyFallback:true,aiCount:1,userCount:0}})
+ assert.deepEqual(await query(scope),[''])
+ const special=[{speaker:'ai',text:example+'【摘】独立匹配【止】'}]
+ assert.equal((await call('cleanQuery',{scope,messages:special})).messages[0].text,'独立匹配')
+ await assert.rejects(call('cleanQuery',{scope,messages,rulesVersion:saved.rulesVersion}),/改变/)
+})
+test('query count defaults and validation, disabled or absent extractors and empty queries fail closed',async t=>{
+ const call=makeState(t),scope='c:one/'
+ await setup(call)
+ const state=await call('sync',{scope,...native('au')})
+ assert.deepEqual(state.queryWindow,{ai:1,user:1})
+ const base=await call('rules',{scope})
+ for(const bindings of [{userCount:1.2},{aiCount:21},{userCount:-1},{bodyFallback:1},{summaryRegex:{pattern:'(',flags:'g'}},{summaryRegex:{pattern:'a',flags:'gg'}}]){
+  await assert.rejects(call('saveRules',{scope,...base,bindings}))
+ }
+ const messages=[{speaker:'ai',text:'不准发送'},{speaker:'user',text:'用户'}]
+ const get=async()=>(await call('cleanQuery',{scope,messages})).messages.map(m=>m.text)
+ assert.deepEqual(await get(),['','用户'])
+ await call('saveRules',{...base,scope,bindings:{bodyFallback:true},global:[{...keep,fallback:true}]})
+ assert.deepEqual(await get(),['','用户'])
+ const result=await call('recall',{scope,query:'',rulesVersion:(await call('rules',{scope})).rulesVersion})
+ assert.equal(result.yaml,'')
+ assert.equal(typeof result.table,'string')
+ assert.equal(await call('record'),null)
 })

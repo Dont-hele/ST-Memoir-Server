@@ -151,6 +151,21 @@ export function presetConfig(value={}){
     result[k]=obj[k]
    }
   }
+  for(const key of ['userCount','aiCount']){
+   if(!(key in obj))continue
+   if(!Number.isInteger(obj[key])||obj[key]<0||obj[key]>20)throw Error('召回条数请填 0–20 的整数')
+   result[key]=obj[key]
+  }
+  if('bodyFallback' in obj){
+   if(typeof obj.bodyFallback!=='boolean')throw Error('检查正文回退开关')
+   result.bodyFallback=obj.bodyFallback
+  }
+  if('summaryRegex' in obj){
+   const {pattern,flags}=obj.summaryRegex||{}
+   if(typeof pattern!=='string'||pattern.length>4096||typeof flags!=='string'||!/^[gimsu]*$/.test(flags))throw Error('检查摘要正则与标记 gimsu')
+   try{new RegExp(pattern,flags)}catch(e){throw Error('摘要正则无效 · '+e.message)}
+   result.summaryRegex={pattern,flags}
+  }
   return result
  }
  return {presets:validated,bindings:picks(bindings),localBindings:picks(localBindings)}
@@ -182,4 +197,41 @@ export function resolveRules({global,local,presets=[],bindings={},localBindings=
   }
  }
  return result
+}
+
+// Keep the two quotas independent. Only send the counts to the chat interceptor.
+export function queryOptions({bindings,localBindings}){
+ const {userCount=1,aiCount=1,bodyFallback=false,summaryRegex}={...bindings,...localBindings}
+ return {userCount,aiCount,bodyFallback,summaryRegex}
+}
+
+export async function prepareQuery(rows,opts,entries){
+ const query=applicable(rows,'query')
+ const ai=query.filter(r=>r.sources.includes('ai'))
+ const post=ai.filter(r=>r.mode!=='extract')
+ const regex=opts.summaryRegex
+ const summary=regex?.pattern?[{...regex,name:'AI 摘要',enabled:true,stages:['query'],sources:['ai'],mode:'extract'},...post]:ai
+ // Never let a failed extraction or a preset's "use original" send raw AI content.
+ const strict=rules=>rules.some(r=>r.mode==='extract')?rules.map(r=>({...r,fallback:false})):null
+ const primary=strict(summary)
+ const body=opts.bodyFallback&&strict(applicable(rows,'small').filter(r=>r.sources.includes('ai')))
+ const results=entries.map(()=>({text:'',steps:[],via:'跳过'}))
+ const users=[],replies=[]
+ entries.forEach((e,i)=>(e.speaker==='user'?users:replies).push(i))
+ async function run(indices,rules,stage,via){
+  if(!indices.length||!rules)return
+  const parts=await transform(rules,stage,indices.map(i=>entries[i]))
+  indices.forEach((i,j)=>{
+   const {text,steps}=parts[j]
+   const usable=text.trim()&&(via==='用户消息'||steps.some(s=>s.mode==='extract'&&s.count))
+   results[i]={text:usable?text:'',steps:results[i].steps.concat(steps),via:usable?via:'跳过'}
+  })
+ }
+ await Promise.all([run(users,query,'query','用户消息'),run(replies,primary,'query','AI 摘要')])
+ const misses=replies.filter(i=>!results[i].text.trim())
+ if(body&&misses.length){
+  // Read the original message again, using the effective card's small-summary pipeline.
+  await run(misses,body,'small','小总结正文')
+ }
+ return results
 }
