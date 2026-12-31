@@ -1,4 +1,4 @@
-import {presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
+import {sourcePolicies,presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
@@ -6,7 +6,7 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,floors,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.6'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.7'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -61,12 +61,12 @@ function validateSchedule(cfg){
   if(!Number.isSafeInteger(cfg.delay?.[k])||cfg.delay[k]<0)throw Error('顺延应为非负整数')
  }
 }
-// Grid boundaries stay anchored to floor 1 even after a partial manual run.
+// The opening message (#0) belongs to the first interval, which ends at #period.
 function schedule(cfg,until,len){
  const plan={}
  for(const k of tasks){
   const period=cfg.period[k],delay=cfg.delay[k]
-  const start=until[k]+1,end=Math.ceil(start/period)*period
+  const start=until[k]+1,end=Math.ceil(Math.max(1,start)/period)*period
   const trigger=end+delay
   const manualEnd=Math.min(end,len)
   const last=Math.floor((len-delay)/period)*period
@@ -84,7 +84,8 @@ function profile(cfg,kind,root){
  return {...fields,...Object.fromEntries(Object.entries(o).filter(([k])=>['max','stream','temperature','timeout','retries','model'].includes(k))),key:open(root,box)}
 }
 function list(db){
- const state={rows:[],batches:[],covered:[],table:empty(),until:{small:0,table:0},dictionary:[]}
+ const first=db.get('nativeFloors',false)?0:1
+ const state={first,rows:[],batches:[],covered:[],table:empty(),until:{small:first-1,table:first-1},dictionary:[]}
  const stories=new Map()
  for(const row of db.prepare('SELECT * FROM batches ORDER BY id').iterate()){
   const data=JSON.parse(row.payload),kind=row.kind
@@ -92,9 +93,13 @@ function list(db){
   else if(kind==='small'){
    state.batches.push({start:row.lo,end:row.hi,events:data.filter(r=>!r.parent).map(r=>r.id),details:data.filter(r=>r.parent).length})
    state.rows.push(...data)
-   const prev=state.covered.at(-1)
-   if(prev&&prev[1]+1===row.lo)prev[1]=row.hi
-   else state.covered.push([row.lo,row.hi])
+   // Only actually summarized messages are eligible for hiding.
+   const sources=new Set(data.filter(r=>!r.parent).flatMap(r=>r.floors))
+   for(const floor of [...sources].sort((a,b)=>a-b)){
+    const prev=state.covered.at(-1)
+    if(prev&&prev[1]+1===floor)prev[1]=floor
+    else state.covered.push([floor,floor])
+   }
   }
   else if(kind==='large'){
    for(const s of data.items)stories.set(s.id,s)
@@ -134,7 +139,7 @@ function changeProgress(db,b,state,len,revision){
   return {ok:true}
  }
  const k=b.kind,n=b.target
- if(!tasks.includes(k)||!Number.isSafeInteger(n)||n<0||n>len)throw Error('请填写 0 到当前楼数之间的整数')
+ if(!tasks.includes(k)||!Number.isSafeInteger(n)||n<state.first-1||n>len)throw Error('请填写 '+(state.first-1)+' 到当前末楼之间的整数')
  const from=state.until[k]
  if(n===from)throw Error('进度没有变化')
  const rows=db.prepare('SELECT id,kind,lo,hi FROM batches ORDER BY id').all()
@@ -152,7 +157,7 @@ function changeProgress(db,b,state,len,revision){
  if(k==='small'&&target<from){
   removed.push(...rows.filter(r=>(r.kind==='large'||r.kind==='skip_large')&&r.hi>target))
  }
- const base=rows.reduce((v,r)=>belongs(r)&&r.hi<=target?Math.max(v,r.hi):v,0)
+ const base=rows.reduce((v,r)=>belongs(r)&&r.hi<=target?Math.max(v,r.hi):v,state.first-1)
  const effects={}
  for(const r of removed)effects[r.kind]=(effects[r.kind]||0)+1
  const preview={kind:k,from,target,requested:n,effects,skip:target>base?[base+1,target]:null}
@@ -171,14 +176,54 @@ function changeProgress(db,b,state,len,revision){
  })
  return preview
 }
+const types={a:'ai',u:'user',s:'system',c:'comment',x:'skip'}
+function validateNative({hashes,sources,legacyFloors}){
+ if(typeof sources!=='string'||sources.length!==hashes.length||/[^auscx]/.test(sources)||
+    !Array.isArray(legacyFloors)||legacyFloors.some((n,i)=>!Number.isSafeInteger(n)||n<0||n>=hashes.length||i>0&&n<=legacyFloors[i-1]))
+  throw Error('无效的酒馆楼层映射')
+}
+// v6 counted non-hidden nonempty messages starting at 1. Only map a verified
+// common prefix. Never turn a gap before a migrated summary into coverage.
+function upgradeFloors(db,{hashes,legacyFloors}){
+ const old=db.get('hashes',[])
+ const rows=db.prepare('SELECT * FROM batches ORDER BY id').all()
+ if(rows.length){
+  let n=0
+  while(n<old.length&&n<legacyFloors.length&&old[n]===hashes[legacyFloors[n]])n++
+  const lost=rows.filter(r=>r.hi>n)
+  if(lost.length){
+   db.put('archive',{at:Date.now(),common:n,legacy:true,batches:lost.map(r=>({...r,payload:JSON.parse(r.payload)}))})
+   db.prepare('DELETE FROM batches WHERE hi>?').run(last)
+  }
+  const pos=i=>legacyFloors[i-1]
+  const update=db.prepare('UPDATE batches SET lo=?,hi=?,payload=? WHERE id=?')
+  for(const r of rows){
+   if(r.hi>n)continue
+   if(r.kind==='small'){
+    const data=JSON.parse(r.payload)
+    for(const item of data)item.floors=item.floors.map(pos)
+    r.payload=JSON.stringify(data)
+   }
+   update.run(pos(r.lo),pos(r.hi),r.payload,r.id)
+  }
+ }
+ if(old.length||rows.length){
+  db.put('revision',db.get('revision',0)+1)
+  db.put('record',null)
+  db.put('adjustment',null);db.put('lastRedo',null)
+ }
+ db.put('nativeFloors',true)
+ db.put('hashes',hashes)
+}
 function reconcile(db,hashes,source){
  const old=db.get('hashes',[])
  let n=0
  while(n<Math.min(hashes.length,old.length)&&hashes[n]===old[n])n++
  if(n<old.length){
-  const lost=db.prepare('SELECT * FROM batches WHERE hi>? ORDER BY id').all(n)
+  const last=n-(db.get('nativeFloors',false)?1:0)
+  const lost=db.prepare('SELECT * FROM batches WHERE hi>? ORDER BY id').all(last)
   if(lost.length)db.put('archive',{at:Date.now(),common:n,batches:lost.map(r=>({...r,payload:JSON.parse(r.payload)}))})
-  db.prepare('DELETE FROM batches WHERE hi>?').run(n)
+  db.prepare('DELETE FROM batches WHERE hi>?').run(last)
   db.put('indexStatus','历史已修改，可重建缺失向量')
   db.put('revision',db.get('revision',0)+1)
   db.put('record',null)
@@ -186,14 +231,18 @@ function reconcile(db,hashes,source){
  }
  if(source||n!==old.length||n!==hashes.length)db.put('hashes',hashes)
 }
-function fork(db,path,hashes){
+function fork(db,path,b){
  if(!existsSync(path))return
  const parent=schema(database(path))
  try{
+  const native=parent.get('nativeFloors',false)
+  if(native&&!b.native)throw Error('请更新拾忆前端')
+  const hashes=b.native&&!native?b.legacyFloors.map(i=>b.hashes[i]):b.hashes
+  if(native)db.put('nativeFloors',true)
   const old=parent.get('hashes',[])
   let n=0
   while(n<Math.min(hashes.length,old.length)&&hashes[n]===old[n])n++
-  for(const r of parent.prepare('SELECT * FROM batches WHERE hi<=? ORDER BY id').iterate(n))
+  for(const r of parent.prepare('SELECT * FROM batches WHERE hi<=? ORDER BY id').iterate(n-(native?1:0)))
    db.prepare('INSERT INTO batches VALUES(?,?,?,?,?)').run(r.id,r.kind,r.lo,r.hi,r.payload)
   db.put('hashes',hashes.slice(0,n))
   db.put('fork',n)
@@ -225,16 +274,17 @@ export function commit(db,job,text,cfg){
  if(kind==='table')data=change(state.table,parsed.items.flat(),cfg.locks)
  if(kind==='small'){
   data=[]
-  const all=new Set()
+  const all=new Set(),included=job.included?new Set(job.included):null
   for(const {details,source,...r} of parsed.items){
-   const f=floors(source,start,end)
+   const f=floors(source,start,end).filter(i=>!included||included.has(i))
+   if(!f.length)throw Error('事件没有有效来源，请核对被排除的楼层')
    for(const v of f)all.add(v)
    const id=next('E')
    if(r.related.some(([target])=>!known.has(target)))throw Error('引用不存在的事件')
    data.push({...r,id,floors:f})
    for(const d of details)data.push({...d,id:next('D'),parent:id,floors:f})
   }
-  if(all.size!==end-start+1)throw Error('来源楼层没有覆盖整批，请核对 Floor 后重新解析')
+  if(all.size!==(included?.size??end-start+1))throw Error('来源楼层没有覆盖整批，请核对 Floor 后重新解析')
  }
  if(job.redo){
   // Generation only stages a preview. No live batch changes until approval.
@@ -437,7 +487,7 @@ export async function rpc(root,b,admin){
  const g=database(join(root,'global.sqlite'))
  let db
  try{
-  const cfg=globalConfig(g),action=b.action
+  const cfg=globalConfig(g),action=b.action==='syncNative'?'sync':b.action
   const scope=typeof b.scope==='string'?b.scope:''
   const scopedKey='rules:'+hash(scope)
   const cleanStages=rules=>rules.map(r=>({...r,stages:r.stages.filter(k=>k!=='large')})).filter(r=>r.stages.length)
@@ -447,7 +497,7 @@ export async function rpc(root,b,admin){
    localBindings:scope?activeFields(g.get('bindings:'+hash(scope),{})):{},
   })
   const groups=readRules(),rulesVersion=hash(groups)
-  const rows=resolveRules(groups)
+  const rows=resolveRules(groups),policies=sourcePolicies(groups)
   if(action==='rules')return {...groups,rulesVersion}
   if(action==='saveRules'){
    if(b.rulesVersion!==rulesVersion)throw Error('规则在别处修改过，请重新打开')
@@ -468,12 +518,17 @@ export async function rpc(root,b,admin){
    return {rulesVersion:hash(readRules())}
   }
   if(action==='testRules'){
-   const draft=resolveRules({global:validateRules(b.global),local:validateRules(b.local),...presetConfig(b)})
+   const config={global:validateRules(b.global),local:validateRules(b.local),...presetConfig(b)}
+   const draft=resolveRules(config)
    if(!['user','ai'].includes(b.speaker)||typeof b.text!=='string'||b.text.length>200000)throw Error('请检查测试来源或缩短样本')
+   if(sourcePolicies(config)[b.stage]?.[b.speaker]===false)return {excluded:true,text:'',steps:[]}
    const speaker=b.stage==='output'?undefined:b.speaker
    return (await transform(draft,b.stage,[{speaker,text:b.text}]))[0]
   }
-  if(action==='cleanQuery')return {messages:await cleanInputs(rows,'query',b.messages)}
+  if(action==='cleanQuery'){
+   if(b.rulesVersion&&b.rulesVersion!==rulesVersion)throw Error('正则已改变，请重试')
+   return {messages:await cleanInputs(rows,'query',b.messages.filter(m=>policies.query[m.source||m.speaker]))}
+  }
   if(action==='recall'&&((b.rulesVersion&&b.rulesVersion!==rulesVersion)||(!b.rulesVersion&&applicable(rows,'query').length)))throw Error('正则规则已变化，请重新生成')
   if(action==='demo'){
    const rows=[
@@ -525,12 +580,19 @@ export async function rpc(root,b,admin){
   const path=join(root,hash(b.chat)+'.sqlite')
   db=schema(database(path))
   if(action==='sync'){
+   if(b.action==='syncNative'&&!b.native)throw Error('缺少原楼号信息')
    if(!Array.isArray(b.hashes)||b.hashes.some(x=>typeof x!=='string'))throw Error('无效消息列表')
+   if(db.get('nativeFloors',false)&&!b.native)throw Error('请更新拾忆前端后刷新页面')
+   if(b.native)validateNative(b)
    db.tx(()=>{
     if(!db.get('initialized')){
      const parent=b.parent&&g.get('name:'+hash(b.parent))
-     if(parent&&parent!==hash(b.chat))fork(db,join(root,parent+'.sqlite'),b.hashes)
+     if(parent&&parent!==hash(b.chat))fork(db,join(root,parent+'.sqlite'),b)
      db.put('initialized',true)
+    }
+    if(b.native){
+     if(!db.get('nativeFloors',false))upgradeFloors(db,b)
+     if(db.get('sources','')!==b.sources)db.put('sources',b.sources)
     }
     reconcile(db,b.hashes)
    })
@@ -554,10 +616,10 @@ export async function rpc(root,b,admin){
    if(job.status==='browser'&&Date.now()-job.at>1200000)job.status='interrupted'
    return job
   }
-  const state=list(db),len=db.get('hashes',[]).length
+  const state=list(db),len=db.get('hashes',[]).length+state.first-1
   if(['previewProgress','setProgress','undoProgress'].includes(action))return changeProgress(db,b,state,len,revision)
-  const summary={until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),rulesVersion,cleanQuery:!!applicable(rows,'query').length}
+  const summary={first:state.first,until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
+  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:!!applicable(rows,'query').length}
   if(action==='applyRedo'||action==='undoRedo'||action==='discardRedo'){
    const result=finishRedo(db,b,state,revision)
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))
@@ -627,13 +689,13 @@ export async function rpc(root,b,admin){
    if(redo){
     if(b.scheduled||b.revision!==revision||b.redo!==true)throw Error('重做参数无效')
     checkBatch(state,{...b,smallUntil:state.until.small})
-    if(!Array.isArray(b.messages)||b.messages.length!==end-start+1||b.messages.some((m,i)=>m.floor!==start+i||typeof m.text!=='string'||!m.text.trim()))throw Error('重做需提供完整的原批次楼层')
+    if(state.first&&(!Array.isArray(b.messages)||b.messages.length!==end-start+1||b.messages.some((m,i)=>m.floor!==start+i||typeof m.text!=='string'||!m.text.trim())))throw Error('重做需提供完整的原批次楼层')
    }
-   if(!Number.isInteger(end)||end<start||end>len||end-start>=2000)throw Error('楼层范围错误，请刷新')
+   if(!Number.isInteger(end)||end<start||end>len||end-start>=(start===0?2001:2000))throw Error('楼层范围错误，请刷新')
    if(b.start!=null&&b.start!==start)throw Error('任务进度已变化，请刷新面板')
    function checkStart(){
     if(b.scheduled){
-     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length)[k]
+     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length+state.first-1)[k]
      if(!next.ready||next.end!==end)throw Error('尚未到触发楼层或周期已变动')
     }
     const busy=current(db).find(x=>x.kind===k&&(x.status==='running'||(x.status==='browser'&&Date.now()-x.at<1200000)))
@@ -643,11 +705,31 @@ export async function rpc(root,b,admin){
    }
    const pending=checkStart()
    if(pending)return pending
-   const prompt=await promptFor(k,cfg,state,start,end,b.messages,rows)
+   let input=b.messages||[],included
+   if(!state.first){
+    if(b.rulesVersion!==rulesVersion)throw Error('规则已更改，请刷新后重试')
+    const sources=db.get('sources',''),expected=[]
+    for(let i=k==='table'?Math.max(0,start-5):start;i<=end;i++){
+     const source=types[sources[i]]
+     if(policies[k][source])expected.push(i)
+    }
+    if(input.length!==expected.length||input.some((m,i)=>m.floor!==expected[i]||m.speaker!==(sources[m.floor]==='u'?'user':'ai')||typeof m.text!=='string'||!m.text.trim()))throw Error('楼层或来源已变化，请刷新面板')
+    included=expected.filter(i=>i>=start)
+    if(!included.length){
+     if(redo)throw Error('当前来源设置已排除这批全部消息，保留旧记忆')
+     const job={id:randomUUID(),kind:k,start,end,at:Date.now(),status:'done',revision,prompt:'本批已全部排除，未调用模型。',output:'',skipped:true}
+     db.tx(()=>{
+      db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run('skip_'+k,start,end,'null')
+      saveLog(db,job)
+     })
+     return {id:job.id}
+    }
+   }else input=input.filter(m=>m.speaker!=='user'||policies[k].user)
+   const prompt=await promptFor(k,cfg,state,start,end,input,rows)
    if(revision!==db.get('revision',0)||list(db).until[k]!==state.until[k]||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
    const raced=checkStart()
    if(raced)return raced
-   const job={...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
+   const job={included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
    saveLog(db,job)
    if(c.kind==='st')return {id:job.id,prompt:job.prompt,profile:c.model,max:c.max,stream:c.stream}
    live.set(job.id,job);void run(path,job,c,cfg,root)

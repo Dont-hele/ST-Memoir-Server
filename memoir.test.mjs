@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.6')
+ assert.equal(r.ver,'0.1.0-alpha.7')
 })
 
 import {createServer} from 'node:http'
@@ -546,4 +546,95 @@ test('redo handles different slice counts, clears removed details and protects s
  await run('small',memory(thing('5-6','结尾')),6)
  await assert.rejects(call('applyRedo',{id:newJob.id,revision:data.revision}),/进度/)
  assert.equal((await call('data')).undoRedo,null)
+})
+
+const native=(sources,hashes=Array.from(sources,(_,i)=>String(i)))=>({
+ native:true,sources,hashes,legacyFloors:[...sources].flatMap((x,i)=>'au'.includes(x)?[i]:[]),
+})
+const rawInputs=(floors,user=[])=>floors.map(floor=>({floor,name:'甲',speaker:user.includes(floor)?'user':'ai',text:'正文'+floor}))
+test('native #0 to #666: no compressed numbering, source switches preserve holes and filter before generation',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const scope='card/'
+ const rules=await call('rules',{scope})
+ await call('saveRules',{...rules,scope,bindings:{'omit:small':true,'comment:table':true}})
+ const payload={...native('auscxa'+'a'.repeat(661)),scope,legacyFloors:Array.from({length:87},(_,i)=>i+580)}
+ const s=await call('sync',payload)
+ assert.equal(s.len,666)
+ assert.equal(s.plan.small.count,33)
+ assert.equal(s.plan.small.start,0)
+ assert.equal(s.plan.small.end,20)
+ assert.deepEqual(s.policies.query,{ai:true,user:true,system:false,comment:false})
+ const args={scope,revision:s.revision,rulesVersion:s.rulesVersion,kind:'small',end:5,start:0}
+ await assert.rejects(call('start',{...args,messages:rawInputs([0,1,5],[1])}),/来源/)
+ const {id,prompt}=await call('start',{...args,messages:rawInputs([0,5])})
+ assert.match(prompt,/正文0/)
+ assert.doesNotMatch(prompt,/正文1|正文2|正文3/)
+ await assert.rejects(call('repair',{id,text:memory(thing('0','漏掉后文'))}),/覆盖/)
+ await call('repair',{id,text:memory(thing('0-5','相关剧情'))})
+ const data=await call('data')
+ assert.deepEqual(data.covered,[[0,0],[5,5]])
+ assert.deepEqual(data.rows[0].floors,[0,5])
+ assert.equal(data.until.small,5)
+ const table=await call('start',{...args,kind:'table',messages:rawInputs([0,1,3,5],[1])})
+ assert.match(table.prompt,/正文3/)
+ assert.match(table.prompt,/正文1/)
+ assert.doesNotMatch(table.prompt,/正文2/)
+ await call('repair',{id:table.id,text:'<Operations>NOOP</Operations>'})
+ const redo=await call('start',{...args,redo:true,messages:rawInputs([0,5])})
+ await call('repair',{id:redo.id,text:memory(thing('0,5','更新剧情'))})
+ await call('applyRedo',{id:redo.id,revision:s.revision})
+ assert.deepEqual((await call('data')).covered,data.covered)
+})
+test('user-only presets, independent overrides, test preview and query operate on the same sources',async t=>{
+ const call=makeState(t),scope='角色/'
+ await setup(call)
+ const preset={id:'p_user',name:'用户正文',userOnly:true,rules:[rule('extract','<u>(.*?)</u>',{sources:['user']})]}
+ const flags={small:'p1','user:small':'p_user','omit:query':true,'system:table':true}
+ const settings={...await call('rules',{scope}),scope,presets:[...presets,preset],bindings:flags,localBindings:{'omit:query':false,'user:query':'p_user'}}
+ await call('saveRules',settings)
+ const s=await call('sync',{...native('au'),scope})
+ const messages=[{floor:0,speaker:'ai',text:example},{floor:1,speaker:'user',text:'外面<u>里面</u>'}]
+ const {prompt}=await call('start',{scope,kind:'small',end:1,messages,rulesVersion:s.rulesVersion})
+ assert.match(prompt,/前后/)
+ assert.match(prompt,/里面/)
+ assert.doesNotMatch(prompt,/外面|题外话/)
+ assert.equal((await call('cleanQuery',{scope,messages})).messages[1].text,'里面')
+ assert.equal((await call('cleanQuery',{messages})).messages.length,1)
+ assert.equal((await call('testRules',{...settings,localBindings:{},stage:'query',...messages[1]})).excluded,true)
+ assert.equal((await call('testRules',{...settings,stage:'query',...messages[1]})).text,'里面')
+ assert.equal(s.policies.table.system,true)
+ assert.equal(s.policies.table.comment,false)
+ assert.equal(s.policies.small.system,false)
+})
+test('excluded-only batch advances without a model, hides nothing and can be rewound to #0',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const s=await call('sync',native('csx'))
+ const job=await call('start',{kind:'small',end:2,messages:[],rulesVersion:s.rulesVersion})
+ assert.equal(job.prompt,undefined)
+ assert.equal((await call('log',{id:job.id})).skipped,true)
+ const after=await call('status')
+ assert.deepEqual(after.covered,[])
+ assert.equal(after.until.small,2)
+ await call('setProgress',{...await progressArgs(call,'small',-1),confirmed:-1})
+ assert.equal((await call('status')).plan.small.start,0)
+})
+test('migrate compressed floors once and preserve source gaps, branch and edit boundaries',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ const raw={...native('aaaaa',['0','1','hidden','2','end']),legacyFloors:[1,3,4],alias:'A'}
+ const s=await call('sync',raw)
+ assert.deepEqual(s.covered,[[1,1],[3,3]])
+ assert.equal(s.until.small,3)
+ assert.deepEqual((await call('data')).rows[0].floors,[1,3])
+ const second=await call('sync',{...raw,legacyFloors:[0,1,2,3,4]})
+ assert.equal(second.revision,s.revision)
+ assert.deepEqual(second.covered,s.covered)
+ const branch=await call('sync',{...raw,chat:'branch',alias:'child',parent:'A',hashes:['0','1','hidden','2','edited']})
+ assert.deepEqual(branch.covered,s.covered)
+ const shorter=await call('sync',{...raw,hashes:['0','1','hidden','edit','end']})
+ assert.equal(shorter.until.small,-1)
+ assert.equal((await call('data',{chat:'branch'})).rows.length,3)
+ await assert.rejects(call('sync',history(5)),/更新/)
 })

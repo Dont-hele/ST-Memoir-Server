@@ -103,7 +103,7 @@ export async function cleanInputs(rows,stage,entries){
  const results=await transform(rows,stage,entries)
  return entries.map((entry,i)=>{
   const value=results[i].text
-  if(stage!=='query'&&!value.trim()&&entry.text.trim())throw Error('清洗后无正文 · '+(entry.floor?'第 '+entry.floor+' 楼':'第 '+(i+1)+' 段')+'，任务已暂停，请检查提取规则')
+  if(stage!=='query'&&!value.trim()&&entry.text.trim())throw Error('清洗后无正文 · '+(entry.floor!=null?'第 '+entry.floor+' 楼':'第 '+(i+1)+' 段')+'，任务已暂停，请检查提取规则')
   return {...entry,text:value}
  })
 }
@@ -128,7 +128,7 @@ export function presetConfig(value={}){
   if(!name||name.length>50||names.has(name))throw Error('请使用不重复的预设名，最长 50 字')
   ids.add(p.id);names.add(name)
   if(!Array.isArray(p.rules)||p.rules.some(r=>!r.sources?.length))throw Error('预设规则需要指定消息来源')
-  return {id:p.id,name,rules:validateRules(p.rules.map(r=>({...r,stages})))}
+  return {id:p.id,name,...(p.userOnly?{userOnly:true}:{}),rules:validateRules(p.rules.map(r=>({...r,stages})))}
  })
  function picks(obj){
   const result={}
@@ -138,22 +138,47 @@ export function presetConfig(value={}){
    if(!['off','legacy'].includes(id)&&!ids.has(id))throw Error('请重新选择已删除的预设')
    result[stage]=id
   }
+  for(const stage of stages.slice(0,-1)){
+   const key='user:'+stage,id=obj[key]
+   if(id){
+    if(!['off','legacy','follow'].includes(id)&&!ids.has(id))throw Error('用户预设不存在')
+    result[key]=id
+   }
+   for(const flag of ['omit','system','comment']){
+    const k=flag+':'+stage
+    if(obj[k]==null)continue
+    if(typeof obj[k]!=='boolean')throw Error('来源开关无效')
+    result[k]=obj[k]
+   }
+  }
   return result
  }
  return {presets:validated,bindings:picks(bindings),localBindings:picks(localBindings)}
 }
+export function sourcePolicies({bindings={},localBindings={}}){
+ const flags={...bindings,...localBindings}
+ return Object.fromEntries(stages.slice(0,-1).map(stage=>[stage,{
+  user:!flags['omit:'+stage],ai:true,system:!!flags['system:'+stage],comment:!!flags['comment:'+stage],
+ }]))
+}
 export function resolveRules({global,local,presets=[],bindings={},localBindings={}}){
- const legacy=[...global,...local]
- const result=[]
+ const legacy=[...global,...local],flags={...bindings,...localBindings},result=[]
+ function pipeline(id,stage){
+  if(id==='off')return []
+  if(id==='legacy')return legacy.filter(r=>r.stages.includes(stage))
+  const preset=presets.find(p=>p.id===id)
+  if(!preset)throw Error('绑定的正则预设已不存在')
+  return preset.rules
+ }
  for(const stage of stages){
-  const id=localBindings[stage]||bindings[stage]||'legacy'
-  if(id==='off')continue
-  if(id==='legacy'){
-   for(const r of legacy)if(r.stages.includes(stage))result.push({...r,stages:[stage]})
-  }else{
-   const p=presets.find(x=>x.id===id)
-   if(!p)throw Error('绑定的正则预设已不存在')
-   for(const r of p.rules)result.push({...r,stages:[stage]})
+  const base=flags[stage]||'legacy',user=flags['user:'+stage]||'follow'
+  const separate=stage!=='output'&&user!=='follow'
+  for(const r of pipeline(base,stage)){
+   if(separate&&!r.sources.includes('ai'))continue
+   result.push({...r,stages:[stage],sources:separate?['ai']:r.sources})
+  }
+  if(separate)for(const r of pipeline(user,stage)){
+   if(r.sources.includes('user'))result.push({...r,stages:[stage],sources:['user']})
   }
  }
  return result
