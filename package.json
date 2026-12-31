@@ -1,0 +1,9 @@
+{
+  "name": "st-memoir-server",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "engines": {"node": ">=22.13.0"},
+  "scripts": {"test": "node --test memoir.test.mjs"}
+}

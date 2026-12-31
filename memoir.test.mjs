@@ -1,0 +1,199 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {rpc} from './store.mjs'
+import {parse,change,empty} from './protocol.mjs'
+import {decode,request} from './providers.mjs'
+import {recall} from './recall.mjs'
+import {init,exit} from './index.mjs'
+const text='<Memory><Thing><Floor>1-2</Floor><Tag>人物|小林|主要\n物品|木盒</Tag><Content>小林把木盒交给姐姐。</Content><Detail><Tag>物品|银白莲花</Tag><Content>盒盖刻着银白莲花和一只鹤。</Content></Detail><Detail><Tag>天气|大雾</Tag><Content>当晚雾很大。</Content></Detail></Thing></Memory>'
+const makeState=t=>{
+ const root=mkdtempSync(join(tmpdir(),'memoir-'))
+ t.after(()=>rmSync(root,{recursive:true,force:true}))
+ return (action,data={})=>rpc(root,{action,chat:'a',...data},true)
+}
+async function setup(call){
+ const {config}=await call('config')
+ config.profiles=[{id:'1',kind:'st',model:'fake'}]
+ config.assign={small:'1',table:'1',large:'1'}
+ await call('save',{config})
+ await call('sync',{hashes:['1','2'],alias:'A'})
+ return async(kind,output,end=2,chat='a')=>{
+  const {id}=await call('start',{chat,kind,end,messages:[]})
+  await call('repair',{chat,id,text:output})
+  return id
+ }
+}
+test('XML structure and partial preview',()=>{
+ const before=text.slice(0,-9)
+ assert.throws(()=>parse(before,'small'))
+ assert.equal(parse(before,'small',true).length,1)
+ assert.equal(parse(text,'small').items[0].details.length,2)
+ assert.throws(()=>parse(text+'extra','small'))
+})
+test('lock and unsafe path',()=>{
+ assert.throws(()=>change(empty(),[['UPDATE','人物>__proto__>x','y']]))
+ assert.deepEqual(change(empty(),[['UPDATE','时空>城市','A']],['时空']),empty())
+})
+test('SQLite flow, independent jobs, trace, detail-only hit and offline replay',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ await run('table','<Operations>UPDATE|时空>时间|傍晚</Operations>')
+ await run('large','<Storyline><Title>相遇</Title><Action>CREATE</Action><Events>E1</Events><Status>Active</Status><Tag>事件|礼物</Tag><Content>童年往事</Content></Storyline>')
+ const state=await call('data')
+ assert.deepEqual(state.counts,[1,2,1])
+ assert.equal(state.table.时空.时间,'傍晚')
+ const r=await call('recall',{query:'银白莲花'})
+ assert.match(r.yaml,/银白莲花/)
+ assert.match(r.yaml,/小林把木盒/)
+ assert.doesNotMatch(r.yaml,/当晚|童年往事|D1|E1/)
+ const orig=await call('record')
+ assert.equal(orig.chosen[0].details.length,1)
+ const trial=await call('trial',{opts:{min:101}})
+ assert.equal(trial.chosen.length,0)
+ assert.equal((await call('record')).yaml,r.yaml)
+})
+test('missing coverage and invalid repair never advance summary',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await assert.rejects(run('small',text.replace('1-2','2')))
+ assert.equal((await call('status')).until.small,0)
+ const [{id}]=await call('logs')
+ await call('repair',{id,text})
+ await assert.rejects(call('repair',{id,text}))
+ assert.deepEqual((await call('data')).counts,[1,2,0])
+})
+test('branch copies only common history and remains independent',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ await call('sync',{chat:'b',hashes:['1','2','3'],parent:'A',alias:'B'})
+ await call('sync',{chat:'c',hashes:['1','x'],parent:'A'})
+ await call('sync',{hashes:['1','edited']})
+ assert.deepEqual((await call('status')).counts,[0,0,0])
+ assert.deepEqual((await call('status',{chat:'b'})).counts,[1,2,0])
+ assert.deepEqual((await call('status',{chat:'c'})).counts,[0,0,0])
+})
+test('reject stale result after edit',async t=>{
+ const call=makeState(t);await setup(call)
+ const {id}=await call('start',{kind:'small',end:2})
+ await call('sync',{hashes:['1','3']})
+ await assert.rejects(call('repair',{id,text}))
+})
+test('25 distinct events even with 30 details in the first one',()=>{
+ const rows=Array.from({length:27},(_,i)=>({id:'E'+(i+1),content:'城堡晚宴 第'+i+'幕',tags:[['事件','城堡晚宴']],floors:[i+1]}))
+ for(let n=0;n<30;n++)rows.push({id:'D'+n,content:'城堡晚宴服饰'+n,tags:[['事件','城堡晚宴']],parent:'E1'})
+ const r=recall({rows,query:'城堡晚宴',opts:{min:1,detail:1}})
+ assert.equal(new Set(r.chosen.map(e=>e.id)).size,25)
+ assert.equal(r.chosen.find(e=>e.id==='E1').details.length,30)
+ assert.equal(recall({rows,query:'大海'}).chosen.length,0)
+})
+test('synonyms, support for real vectors and story traversal',()=>{
+ const rows=[{id:'E1',content:'船长启航',tags:[['人物','船长','主要']],floors:[1]},{id:'T1',events:['E1'],tags:[['事件','海上旅途']],content:'海上旅途'}]
+ assert.match(recall({rows,query:'老张',dict:'ALIAS|船长|老张'}).yaml,/船长/)
+ assert.match(recall({rows,query:'海上旅途'}).yaml,/船长/)
+ assert.match(recall({rows,query:'舵手',qv:[1,0],vectors:{E1:[[1,0],[1,0]]}}).yaml,/船长/)
+})
+test('SSE arbitrary byte boundaries, incomplete stream rejected',async()=>{
+ const s='data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\r\n\r\n'
+ function stream(str){const buf=Buffer.from(str);return new Response(new ReadableStream({start(c){for(let i=0;i<buf.length;i+=7)c.enqueue(buf.subarray(i,i+7));c.close()}}),{headers:{'content-type':'text/event-stream'}})}
+ assert.equal((await decode(stream(s+'data: [DONE]\n\n'),()=>{})).output,text)
+ await assert.rejects(decode(stream(s),()=>{}))
+})
+test('provider response shapes',async()=>{
+ for(const [kind,p] of [['openai',{choices:[{message:{content:text}}]}],['anthropic',{content:[{text}]}],['gemini',{candidates:[{content:{parts:[{text}]}}]}]]){
+  assert.equal((await decode(Response.json(p),()=>{})).output,text)
+  assert.ok(request({kind,model:'x'},'hello').path)
+ }
+})
+test('API keys are not returned and changing host never reuses secret',async t=>{
+ const call=makeState(t)
+ const {config}=await call('config')
+ config.profiles=[{id:'x',kind:'openai',url:'https://example.org',key:'sample-secret'}]
+ await call('save',{config})
+ const result=await call('config')
+ assert.ok(!JSON.stringify(result).includes('sample-secret'))
+ result.config.profiles[0].url='https://example.com'
+ await assert.rejects(call('save',{config:result.config}))
+})
+test('worker bridge and auth-scoped storage',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'memoir-worker-'));t.after(async()=>{await exit();rmSync(dir,{recursive:true,force:true})})
+ let post
+ await init({post:(route,fn)=>{assert.equal(route,'/rpc');post=fn}})
+ const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
+ let r
+ await post(req,{set(){},status(){return this},json(x){r=x}})
+ assert.equal(r.ver,'0.1.0-alpha.1')
+})
+
+import {createServer} from 'node:http'
+import {setTimeout as wait} from 'node:timers/promises'
+async function until(fn){
+ for(let i=0;i<160;i++){if(await fn())return;await wait(10)}
+ assert.fail('Timeout waiting for test server')
+}
+test('local HTTP stream shows a preview before commit, builds multi-vectors and replays offline',async t=>{
+ const call=makeState(t),{config}=await call('config')
+ const paths=[]
+ let release
+ const server=createServer(async(req,res)=>{
+  let body=''
+  for await(const chunk of req)body+=chunk
+  const b=JSON.parse(body)
+  paths.push(req.url)
+  if(req.url==='/v1/embeddings'){
+   res.setHeader('content-type','application/json')
+   res.end(JSON.stringify({data:b.input.map((s,index)=>({index,embedding:s.includes('莲花')?[1,0]:[0,1]}))}))
+   return
+  }
+  res.setHeader('content-type','text/event-stream')
+  const frame=content=>'data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n'
+  res.write(frame(text.slice(0,-9)))
+  release=()=>res.end(frame(text.slice(-9))+'data: [DONE]\n\n')
+ })
+ server.listen(0,'127.0.0.1')
+ await new Promise(resolve=>server.once('listening',resolve))
+ t.after(()=>{server.closeAllConnections();server.close()})
+ const url='http://127.0.0.1:'+server.address().port+'/v1'
+ config.profiles=[{id:'g',url,kind:'openai',model:'g'},{id:'v',url,kind:'embed',model:'v'}]
+ config.assign={small:'g',embedding:'v'}
+ await call('save',{config})
+ await call('sync',{hashes:['one','two']})
+ const {id}=await call('start',{kind:'small',end:2,messages:[]})
+ await until(async()=> (await call('log',{id})).preview.length===1)
+ assert.equal((await call('status')).until.small,0)
+ release()
+ await until(async()=> (await call('status')).index==='向量已就绪')
+ const r=await call('recall',{query:'银白莲花'})
+ assert.match(r.yaml,/银白莲花/)
+ assert.equal((await call('trial',{opts:{}})).yaml,r.yaml)
+ assert.deepEqual(paths,['/v1/chat/completions','/v1/embeddings','/v1/embeddings'])
+})
+test('offline demo independent of current chat and real record',async t=>{
+ const call=makeState(t)
+ const demo=await call('demo')
+ assert.equal(demo.chosen.length,1)
+ assert.equal(demo.chosen[0].details.length,1)
+ assert.doesNotMatch(demo.yaml,/末班车|停航/)
+ assert.equal(await call('record'),null)
+})
+test('manual edit, race protection, log clearing and recovery of invalidated records',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ const previous=(await call('data')).rows[0]
+ const edit={id:'E1',previous,tags:previous.tags,content:'改过的内容'}
+ await call('edit',edit)
+ await assert.rejects(call('edit',edit))
+ await call('clearLogs')
+ assert.equal((await call('logs')).length,0)
+ assert.equal((await call('data')).rows[0].content,edit.content)
+ await call('sync',{hashes:['one']})
+ assert.equal((await call('archive')).batches[0].payload[0].content,edit.content)
+})
+test('same source similarity penalty is lifted for complete retelling',()=>{
+ const rows=['甲','乙'].map((x,i)=>({id:'E'+i,tags:[['地点','城堡']],content:'城堡晚宴'+x,floors:[1,2]}))
+ const vectors={E0:[[1,0],[1,0]],E1:[[1,0],[1,0]]}
+ const run=query=>recall({rows,query,vectors,opts:{min:1}})
+ assert.equal(run('城堡晚宴').chosen[1].deduction,25)
+ assert.equal(run('城堡晚宴的完整经过').chosen[1].deduction,0)
+})
