@@ -123,7 +123,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.1')
+ assert.equal(r.ver,'0.1.0-alpha.2')
 })
 
 import {createServer} from 'node:http'
@@ -196,4 +196,84 @@ test('same source similarity penalty is lifted for complete retelling',()=>{
  const run=query=>recall({rows,query,vectors,opts:{min:1}})
  assert.equal(run('城堡晚宴').chosen[1].deduction,25)
  assert.equal(run('城堡晚宴的完整经过').chosen[1].deduction,0)
+})
+
+import {validateRules,cleanInputs,transform,cleanOutput} from './rules.mjs'
+function rule(mode,pattern,options={}){
+ return {name:mode,mode,enabled:true,pattern,flags:'g',replacement:'',stages:['small','table','query'],sources:['ai'],...options}
+}
+const keep=rule('extract','<正文>([\\s\\S]*?)</正文>')
+const remove=rule('remove','<status>[\\s\\S]*?</status>')
+const example='题外话<正文>前<status>晴</status>后</正文>尾注'
+test('global exclusions run AFTER card extraction, regardless of sort order; replace always last',async t=>{
+ const call=makeState(t)
+ const result=await call('testRules',{global:[
+  rule('replace','前后',{replacement:'结果'}),
+  rule('remove','题外话|<正文>|</正文>'),remove
+ ],local:[keep],text:example,speaker:'ai',stage:'small'})
+ assert.equal(result.text,'结果')
+ assert.deepEqual(result.steps.map(s=>s.mode),['extract','merge','remove','remove','replace'])
+})
+test('retention unions overlapping ranges in source order, handles multiple matches and whole-tag opt-in',async()=>{
+ const text='外<正文>甲乙丙</正文>尾<旁>丁</旁><正文>甲乙丙</正文>'
+ const [a]=await transform([rule('extract','<旁>(.*?)</旁>'),rule('extract','甲乙'),keep,keep],'small',[{text,speaker:'ai'}])
+ assert.equal(a.text,'甲乙丙\n丁\n甲乙丙')
+ const [b]=await transform([{...keep,whole:true}],'small',[{text,speaker:'ai'}])
+ assert.equal(b.text,'<正文>甲乙丙</正文>\n<正文>甲乙丙</正文>')
+})
+test('no retention hit fails closed, explicitly enabled fallback still runs exclusions',async()=>{
+ const msg={floor:8,speaker:'ai',text:'原文<status>尾</status>'}
+ await assert.rejects(cleanInputs([keep],'small',[msg]),/第 8 楼/)
+ assert.equal((await cleanInputs([{...keep,fallback:true},remove],'small',[msg]))[0].text,'原文')
+ assert.equal((await cleanInputs([keep],'query',[msg]))[0].text,'')
+ assert.equal((await cleanInputs([keep],'table',[{...msg,speaker:'user'}]))[0].text,msg.text)
+ assert.equal((await cleanInputs([remove],'table',[msg]))[0].text,'原文')
+ assert.equal((await cleanInputs([{...remove,enabled:false}],'table',[msg]))[0].text,msg.text)
+ assert.throws(()=>validateRules([rule('extract','[')]))
+})
+test('clean prompts before dispatch, isolate per card, snapshot output rules, prevent stale saves',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const scope='c:A/',rules=await call('rules',{scope})
+ const output=rule('extract','<result>([\\s\\S]*?)</result>',{stages:['output']})
+ const saved=await call('saveRules',{scope,...rules,global:[remove],local:[keep,output]})
+ await assert.rejects(call('saveRules',{scope,...rules}))
+ assert.equal((await call('rules',{scope:'c:B/'})).local.length,0)
+ const messages=[{floor:1,name:'甲',speaker:'ai',text:example},{floor:2,name:'乙',speaker:'user',text:'用户原文'}]
+ const job=await call('start',{scope,kind:'small',end:2,messages})
+ assert.match(job.prompt,/前后/)
+ assert.match(job.prompt,/用户原文/)
+ assert.doesNotMatch(job.prompt,/status|题外话|尾注/)
+ assert.equal(messages[0].text,example)
+ const query=await call('cleanQuery',{scope,messages})
+ assert.equal(query.messages[0].text,'前后')
+ await call('saveRules',{scope,...saved,global:[],local:[rule('replace','木盒',{replacement:'测试词',stages:['large']})]})
+ await call('repair',{id:job.id,text:'注释<result>'+text+'</result>',fromProvider:true})
+ const log=await call('log',{id:job.id})
+ assert.equal(log.output,text)
+ assert.match(log.originalOutput,/注释/)
+ const big=await call('start',{scope,kind:'large',end:2})
+ assert.match(big.prompt,/测试词/)
+ assert.match((await call('data')).rows[0].content,/木盒/)
+ await assert.rejects(call('recall',{scope,rulesVersion:saved.rulesVersion,query:'前后'}))
+})
+test('unmatched retention does not create jobs or advance floors',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ await call('saveRules',{...await call('rules'),global:[keep]})
+ await assert.rejects(call('start',{kind:'table',end:2,messages:[{floor:1,text:'只有尾注',speaker:'ai'}]}),/第 1 楼/)
+ assert.equal((await call('logs')).length,0)
+ assert.equal((await call('status')).until.table,0)
+})
+test('empty processed output rejected; manual repair never re-runs output rule',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const outputRules=[{...keep,stages:['output']}]
+ await assert.rejects(cleanOutput({outputRules},'bad'))
+ await call('saveRules',{...await call('rules'),global:outputRules})
+ const {id}=await call('start',{kind:'small',end:2,messages:[]})
+ await assert.rejects(call('repair',{id,text,fromProvider:true}))
+ assert.equal((await call('status')).until.small,0)
+ await call('repair',{id,text})
+ assert.equal((await call('status')).until.small,2)
 })
