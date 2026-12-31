@@ -1,5 +1,5 @@
 import {setTimeout as wait} from 'node:timers/promises'
-function base(c){
+export function base(c){
  const u=new URL(c.url)
  if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw Error('请填写有效 API 根地址，不带参数或密钥')
  if(u.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(u.hostname))throw Error('远程服务需使用 HTTPS')
@@ -10,12 +10,13 @@ export function sampling(c,gemini=false){
  for(const [name,key] of [['temperature','temperature'],['topP','top_p'],['topK','top_k']]){
   if(Number.isFinite(c[name]))result[gemini?name:key]=c[name]
  }
+ if(c.kind==='st'||gemini)for(const [k,v] of Object.entries({frequencyPenalty:c.frequencyPenalty,presencePenalty:c.presencePenalty}))if(Number.isFinite(v))result[gemini?k:k.replace('Penalty','_penalty')]=v
  return result
 }
 export function request(c,prompt){
  const gen=c.kind==='gemini',claude=c.kind==='anthropic',stream=c.stream!==false
  const config={max_tokens:c.max||4096,...sampling(c)}
- const headers={'content-type':'application/json'}
+ const headers={'content-type':'application/json',...c.headers}
  let path,body
  if(gen){
   headers['x-goog-api-key']=c.key
@@ -26,7 +27,8 @@ export function request(c,prompt){
   else{if(c.key)headers.Authorization='Bearer '+c.key;path='/chat/completions'}
   body={model:c.model,messages:[{role:'user',content:prompt}],...config,stream}
  }
- return {headers,path,body}
+ if(!gen)for(const [k,v] of Object.entries({frequency_penalty:c.frequencyPenalty,presence_penalty:c.presencePenalty}))if(Number.isFinite(v))body[k]=v
+ return {headers,path,body:{...body,...c.body}}
 }
 async function post(c,{headers,path,body}){
  const res=await fetch(base(c)+path,{method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal:c.signal})
@@ -71,16 +73,50 @@ export async function generate(c,prompt,progress){
   try{return await decode(await post(c,request(c,prompt)),s=>progress(s,attempt))}
   catch(e){
    if(e.retry===false||attempt>=Math.min(3,c.retries??0))throw e
-   await wait([3000,10000,30000][attempt])
+   await wait(c.retryDelay==null?[3000,10000,30000][attempt]:c.retryDelay*1000)
   }
  }
 }
 export async function embed(c,inputs){
  const body={model:c.model,input:inputs}
  if(c.dimensions)body.dimensions=c.dimensions
- const res=await post(c,{headers:{'content-type':'application/json',...(c.key?{Authorization:'Bearer '+c.key}:{})},path:'/embeddings',body})
+ const res=await post(c,{headers:{'content-type':'application/json',...c.headers,...(c.key?{Authorization:'Bearer '+c.key}:{})},path:'/embeddings',body})
  const {data}=await res.json()
  const list=data?.sort((a,b)=>a.index-b.index).map(x=>x.embedding)
  if(list?.length!==inputs.length||list.some(v=>!Array.isArray(v)||!v.length||v.length!==list[0].length||!v.every(Number.isFinite)))throw Error('向量数量或维度不匹配')
  return list
+}
+
+export async function listModels(c){
+ const result=new Set(),seen=new Set()
+ let cursor=''
+ do{
+  const u=new URL(base(c)+'/models')
+  const gen=c.kind==='gemini',claude=c.kind==='anthropic'
+  if(cursor)u.searchParams.set(gen?'pageToken':'after_id',cursor)
+  const headers={...c.headers}
+  if(claude)headers['anthropic-version']='2023-06-01'
+  if(c.key){
+   if(gen)headers['x-goog-api-key']=c.key
+   else if(claude)headers['x-api-key']=c.key
+   else headers.Authorization='Bearer '+c.key
+  }
+  const r=await fetch(u,{headers,redirect:'error',signal:AbortSignal.timeout(20000)})
+  if(!r.ok)throw Error('模型列表 HTTP '+r.status)
+  const payload=await r.json().catch(()=>null)
+  const rows=Array.isArray(payload)?payload:payload?.data?.data??payload?.data??payload?.models
+  if(!Array.isArray(rows))throw Error('接口未提供模型列表，可手填 ID')
+  for(const row of rows){
+   let id=typeof row==='string'?row:row?.id??row?.name
+   if(typeof id!=='string')continue
+   id=id.trim()
+   if(gen)id=id.replace(/^models\//,'')
+   if(id&&id.length<512&&!/[\x00-\x1f]/.test(id)&&(!c.key||id!==c.key))result.add(id)
+  }
+  cursor=gen?payload.nextPageToken:claude&&payload.has_more?payload.last_id:''
+  if(!cursor||typeof cursor!=='string'||seen.has(cursor)||seen.size>=49)break
+  seen.add(cursor)
+ }while(true)
+ if(!result.size)throw Error('没有可用模型，可手填 ID')
+ return [...result].sort()
 }

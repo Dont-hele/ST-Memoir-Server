@@ -5,8 +5,8 @@ import {join} from 'node:path'
 import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 'node:crypto'
 import {empty,prompts,parse,change,floors,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
-import {generate,embed,sampling} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.9'
+import {generate,embed,sampling,base,listModels,request} from './providers.mjs'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.10'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -63,10 +63,115 @@ function globalConfig(db){
  const cfg=db.get('config',{profiles:[],assign:{},options:{},period:{table:10,small:20},dict:'',locks:[],extra:{},overrides:{}})
  return currentConfig({...cfg,delay:{table:0,small:0,...cfg.delay}})
 }
+// Keep one encrypted credential per site. Old profiles are normalized on read and persisted on save.
+function siteConfig(cfg,root){
+ cfg.sites??=[]
+ for(const p of cfg.profiles){
+  if(p.kind==='st')continue
+  if(!p.siteId){
+   const protocol=p.kind==='embed'?'openai':p.kind
+   const site=cfg.sites.find(s=>s.url===p.url&&open(root,s.box)===open(root,p.box))
+   if(site)p.siteId=site.id
+   else{
+    p.siteId='site_'+p.id
+    cfg.sites.push({id:p.siteId,name:p.name||'原有站点',url:p.url,kind:protocol,box:p.box})
+   }
+  }
+  delete p.box
+  const site=cfg.sites.find(s=>s.id===p.siteId)
+  if(site)p.url=site.url
+ }
+ return cfg
+}
+function savedSite(cfg,p,root){
+ const s=cfg.sites.find(s=>s.id===p.siteId)
+ const fields={...p}
+ if(s){
+  fields.url=s.url
+  fields.box=s.box
+  fields.headers=s.headerBox?JSON.parse(open(root,s.headerBox)):{}
+  if(p.followProtocol&&p.kind!=='embed')fields.kind=s.kind
+ }
+ return fields
+}
+function siteInput(cfg,item,root){
+ const {id,name,url,kind,key,headers}=item
+ if(!id||typeof id!=='string'||!['openai','gemini','anthropic'].includes(kind))throw Error('站点配置无效')
+ const prev=cfg.sites.find(s=>s.id===id)
+ const address=typeof url==='string'?url.trim().replace(/\/+$/,''):''
+ if(address)base({url:address})
+ if(prev&&prev.url?.replace(/\/+$/,'')!==address&&((prev.box&&!key)||(prev.headerBox&&!headers)))throw Error('地址改变后请重新输入密钥及自定义请求头，输入 - 清除')
+ const next={id,kind,url:address,name:String(name||'未命名站点').trim(),box:key==='-'?'':key?seal(root,key):prev?.box,headerBox:prev?.headerBox}
+ if(headers){
+  if(headers==='-')next.headerBox=''
+  else{
+   let value
+   try{value=JSON.parse(headers)}catch{throw Error('自定义请求头需填 JSON 对象')}
+   if(!value||typeof value!=='object'||Array.isArray(value)||Object.entries(value).some(([k,v])=>!/^[-\w]+$/.test(k)||/^(?:host|cookie|content-length|connection|transfer-encoding|proxy-authorization|authorization|x-api-key|x-goog-api-key)$/i.test(k)||typeof v!=='string'||/[\r\n]/.test(v)))throw Error('请求头字段无效，请用密钥栏配置鉴权')
+   next.headerBox=seal(root,JSON.stringify(value))
+  }
+ }
+ if(prev?.url===next.url&&prev.kind===kind&&!key&&!headers)next.models=prev.models
+ return next
+}
+function siteSave(cfg,next,root,admin){
+ if(!next.sites)next.sites=[]
+ if(!Array.isArray(next.sites)||new Set(next.sites.map(s=>s.id)).size!==next.sites.length)throw Error('重复站点')
+ if(!admin&&(next.sites.length||cfg.sites.length))throw Error('管理外部站点需要管理员权限')
+ next.sites=next.sites.map(s=>siteInput(cfg,s,root))
+ next.profiles=next.profiles.map(({key,box,hasKey,headers,headerBox,...p})=>{
+  if(!p.id||!['st','openai','gemini','anthropic','embed'].includes(p.kind))throw Error('无效模型预设')
+  if(p.kind==='st'){delete p.siteId;delete p.url;return p}
+  if(!admin)throw Error('自定义服务器连接仅限酒馆管理员')
+  if(!p.siteId){
+   const old=cfg.profiles.find(x=>x.id===p.id)
+   p.siteId=old?.siteId||'site_'+p.id
+   const s=siteInput(cfg,{...p,id:p.siteId,key,kind:p.kind==='embed'?'openai':p.kind},root)
+   if(!next.sites.some(x=>x.id===s.id))next.sites.push(s)
+  }
+  const site=next.sites.find(x=>x.id===p.siteId)
+  if(!site)throw Error('站点仍有预设关联，或尚未保存')
+  if(p.url&&p.url.replace(/\/+$/,'')!==site.url)throw Error('站点地址改变后请重新输入密钥，或检查站点绑定')
+  if(p.body!=null){
+   if(/"(?:api[_-]?key|secret|password|access[_-]?token|authorization|cookie)"\s*:/i.test(JSON.stringify(p.body)))throw Error('请将鉴权信息填写在站点设置中')
+   if(typeof p.body!=='object'||Array.isArray(p.body)||Object.keys(p.body).some(k=>['stream','contents','messages','model','input','__proto__','constructor'].includes(k)))throw Error('自定义请求体不能覆盖消息、模型或流式设置')
+  }
+  delete p.url
+  return p
+ })
+}
+function publicConfig(cfg){
+ return {...cfg,sites:cfg.sites.map(({box,headerBox,...s})=>({...s,hasKey:!!box,hasHeaders:!!headerBox})),profiles:cfg.profiles.map(({box,...p})=>({...p,hasKey:!!cfg.sites.find(x=>x.id===p.siteId)?.box}))}
+}
+function userScope(g,scope,chat){
+ return [scope,chat].map((id,i)=>id?g.get('prefs'+i+':'+hash(id),{}):{})
+}
+function withPrefs(cfg,scopes){
+ const result={...cfg}
+ for(const field of ['assign','period','delay','plans'])result[field]=Object.assign({},cfg[field],...scopes.map(s=>s[field]))
+ return result
+}
+function validatePrefs(input,cfg,plans){
+ const result={}
+ for(const field of ['assign','period','delay','plans']){
+  const values={}
+  for(const k of field==='assign'?[...tasks,'embedding']:tasks){
+   const v=input?.[field]?.[k]
+   if(v==null||v==='')continue
+   if(field==='assign'&&v!=='off'&&!cfg.profiles.some(p=>p.id===v&&(p.kind==='embed')===(k==='embedding')))throw Error('请选择有效预设')
+   if(field==='plans')getPlan({...plans,active:{[k]:v}},k)
+   values[k]=v==='off'?null:v
+  }
+  result[field]=values
+ }
+ validateSchedule(withPrefs(cfg,[result]))
+ return result
+}
+
 function validateParams(p){
  if(!p||typeof p!=='object'||Array.isArray(p))throw Error('模型参数无效')
  const specs=[
-  ['max','最大输出',1],['retries','重试次数',0,3],['temperature','温度',0,undefined,true],
+  ['retryDelay','重试间隔',0,3600,true],['frequencyPenalty','频率惩罚',-2,2,true],['presencePenalty','存在惩罚',-2,2,true],['max','最大输出',1],['retries','重试次数',0,3],['temperature','温度',0,undefined,true],
   ['topP','Top P',0,1,true],['topK','Top K',0],['dimensions','向量维度',1],['batch','每批切片',1,32],
  ]
  for(const [key,label,min,max,decimal] of specs){
@@ -101,7 +206,7 @@ function schedule(cfg,until,len){
 function profile(cfg,kind,root){
  const c=cfg.profiles.find(x=>x.id===cfg.assign[kind])
  if(!c)return null
- const {box,...fields}=c
+ const {box,...fields}=savedSite(cfg,c,root)
  const o=cfg.overrides?.[kind]||{}
  return {...fields,...Object.fromEntries(Object.entries(o).filter(([k])=>['max','stream','temperature','topP','topK','retries','model'].includes(k))),key:open(root,box)}
 }
@@ -332,7 +437,7 @@ export function commit(db,job,text,cfg){
  const state=list(db)
  if(revision!==db.get('revision',0))throw Error('分支或进度已改变，未写入旧结果')
  if(job.redo)checkBatch(state,job)
- else if(state.until[kind]!==start-1)throw Error('任务进度已改变，未写入旧结果')
+ else if(!job.sandbox&&state.until[kind]!==start-1)throw Error('任务进度已改变，未写入旧结果')
  let data
  // Opaque graph keys are independent of floors, order and batch size.
  const known=new Set(state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start).map(r=>r.id))
@@ -351,6 +456,12 @@ export function commit(db,job,text,cfg){
    for(const d of details)data.push({...d,id:next('D'),parent:id,floors:f})
   }
   if(all.size!==(included?.size??end-start+1))throw Error('来源楼层没有覆盖整批，请核对 Floor 后重新解析')
+ }
+ if(job.sandbox){
+  job.staged={before:kind==='table'?state.table:null,after:data,writable:state.until[kind]===start-1}
+  job.status='staged';job.output=text;job.error=''
+  saveLog(db,job)
+  return
  }
  if(job.redo){
   // Generation only stages a preview. No live batch changes until approval.
@@ -496,23 +607,47 @@ function vectorCache(db,c,rows){
  }
  return vectors
 }
-async function build(path,c){
+const retries=new Map()
+async function build(path,c,attempt=0){
  if(!c||c.kind!=='embed')return
+ clearTimeout(retries.get(path));retries.delete(path)
  if(locks.has(path)){queued.set(path,c);return}
  locks.add(path)
  const db=schema(database(path))
  try{
-  const rows=list(db).rows.filter(r=>!db.prepare('SELECT 1 FROM vectors WHERE k=?').get(vk(c,r)))
+  const all=list(db).rows
+  const allowed=new Set(all.map(r=>vk(c,r)))
+  // The cache is scoped to the selected embedding settings. Purge unreferenced entries.
+  const read=db.prepare('SELECT k,length(v) bytes FROM vectors'),drop=db.prepare('DELETE FROM vectors WHERE k=?')
+  const present=new Set()
+  let dim=c.dimensions
+  db.tx(()=>{
+   for(const {k,bytes} of read.all()){
+    if(allowed.has(k)&&bytes>0&&bytes%8===0&&(!dim||dim===bytes/8)){present.add(k);dim=bytes/8}
+    else if(!allowed.has(k)||bytes)drop.run(k)
+   }
+  })
+  const rows=[...new Map(all.filter(r=>!present.has(vk(c,r))).map(r=>[vk(c,r),r])).values()]
+  const total=present.size+rows.length
   const revision=db.get('revision',0)
   db.put('indexStatus','正在更新向量')
   while(rows.length){
    const batch=rows.splice(0,Math.min(32,Math.max(1,c.batch||8)))
+   db.put('indexStatus','向量化中 · '+(total-rows.length-batch.length)+' / '+total)
    const V=await embed(c,batch.flatMap(vectorText).map(s=>(c.docPrefix||'')+s))
+   if(dim&&V[0].length!==dim)throw Error('模型返回维度已改变，请核对预设')
+   dim=V[0].length
    if(revision!==db.get('revision',0))throw Error('分支已改变，请重新构建向量')
    db.tx(()=>batch.forEach((r,i)=>db.prepare('INSERT OR REPLACE INTO vectors VALUES(?,?)').run(vk(c,r),new Float32Array([...V[2*i],...V[2*i+1]]))))
   }
   db.put('indexStatus','向量已就绪')
- }catch(e){db.put('indexStatus','向量未完成，可重建。'+e.message)}
+ }catch(e){
+  db.put('indexStatus','向量未完成 · '+e.message+(attempt<2?'，稍后自动重试':'，下次进入聊天时补齐'))
+  if(attempt<2&&!queued.has(path)){
+   const timer=setTimeout(()=>{if(existsSync(path))void build(path,c,attempt+1)},[6000,30000][attempt])
+   timer.unref();retries.set(path,timer)
+  }
+ }
  finally{
   db.close();locks.delete(path)
   if(queued.has(path)){const next=queued.get(path);queued.delete(path);void build(path,next)}
@@ -532,11 +667,62 @@ async function run(path,job,c,cfg,root){
   job.usage=data.usage;job.ms=Date.now()-job.at
   job.output=await cleanOutput(job,data.output)
   commit(db,job,job.output,cfg)
-  if(job.kind==='small'&&!job.redo)void build(path,profile(cfg,'embedding',root))
+  if(job.kind==='small'&&!job.redo&&!job.sandbox)void build(path,profile(cfg,'embedding',root))
  }catch(e){
   job.error=e.message;job.status='failed'
   if(job.revision===db.get('revision',0))saveLog(db,job)
  }finally{live.delete(job.id);db.close()}
+}
+
+function health(db,state,cfg,rules,hidden,em){
+ const notes=[]
+ const add=(title,detail,level='提醒',view='library')=>notes.push({title,detail,level,view})
+ const rows=state.rows,events=rows.filter(r=>!r.parent),ids=new Set(events.map(r=>r.id))
+ const seen=new Map(),covered=new Set(events.flatMap(x=>x.floors))
+ let orphan=0,dup=0,refs=0,incomplete=0,bad=0
+ for(const r of rows){
+  if(r.parent&&!ids.has(r.parent))orphan++
+  if(!r.content?.trim()||!r.tags?.length)incomplete++
+  if(r.floors?.some(x=>!Number.isInteger(x)||x<state.first||x>state.until.small))bad++
+  if(r.related?.some(([id])=>!ids.has(id)))refs++
+  if(!r.parent){
+   const text=r.content?.replace(/[\p{P}\s]/gu,'')
+   if(text&&seen.has(text))dup++
+   if(text)seen.set(text,r.id)
+  }
+ }
+ const sources=db.get('sources',''),miss=[],extra=[],policy=sourcePolicies(rules).small
+ const last=db.get('hashes',[]).length+state.first-1
+ for(let i=state.first;i<=Math.min(last,state.until.small);i++){
+  if(!covered.has(i)&&(!sources||policy[types[sources[i]]]))miss.push(i)
+ }
+ for(const i of hidden||[])if(!covered.has(i))extra.push(i)
+ const summary=arr=>arr.length+' 楼 · '+arr.slice(0,10).map(n=>'#'+n).join('、')+(arr.length>10?'…':'')
+ if(miss.length)add('总结覆盖有空缺',summary(miss)+'，可能是主动跳过或来源设置曾改变','提醒','overview')
+ if(bad||tasks.some(k=>state.until[k]>last))add('进度与实际楼层不一致','请核对任务进度','异常','overview')
+ if(extra.length)add('拾忆隐藏了未覆盖内容',summary(extra),'异常','overview')
+ if(orphan||incomplete)add('记忆不完整','孤立细节 '+orphan+' 条，正文或标签缺失 '+incomplete+' 条','异常')
+ if(refs)add('关联已失效',refs+' 条引用的事件不存在','异常')
+ if(dup)add('疑似重复事件',dup+' 条正文相同（忽略空白和标点），请人工复核')
+ if(!Object.values(state.table).some(v=>v&&Object.keys(v).length))add('记忆表格为空','还没有写入有效状态','提醒','jobs')
+ if(em){
+  const cache=vectorCache(db,em,rows)
+  let dims=em.dimensions,missing=0,invalid=0
+  for(const r of rows){
+   const v=cache[r.id]
+   if(!v){missing++;continue}
+   dims??=v[0].length
+   if(v.some(a=>!a.length||a.length!==dims||!a.every(Number.isFinite)))invalid++
+  }
+  if(missing||invalid)add('向量索引','缺失 '+missing+' 条，维度或数据异常 '+invalid+' 条',invalid?'异常':'提醒','overview')
+ }
+ for(const k of [...tasks,'embedding']){
+  const p=cfg.profiles.find(p=>p.id===cfg.assign[k])
+  if(!p||!p.model||p.kind!=='st'&&!cfg.sites.some(s=>s.id===p.siteId&&s.url))add(({small:'小总结',table:'填表',embedding:'向量化'})[k]+' 未就绪','检查站点、模型预设与任务绑定','提醒','settings')
+ }
+ try{validateRules(rules.global);validateRules(rules.local);presetConfig(rules);resolveRules(rules)}
+ catch(e){add('检查正则',e.message,'异常','rules')}
+ return {notes,events:events.length,details:rows.length-events.length,covered:covered.size}
 }
 
 function checkOptions(opts){
@@ -553,13 +739,36 @@ export async function rpc(root,b,admin){
  const g=database(join(root,'global.sqlite'))
  let db
  try{
-  const cfg=globalConfig(g),action=b.action==='syncNative'?'sync':b.action
+  const raw=siteConfig(globalConfig(g),root),action=b.action==='syncNative'?'sync':b.action
+  const scopes=userScope(g,b.scope,b.chat)
+  const cfg=withPrefs(raw,scopes)
+  if(action==='savePrefs'){
+   const i=b.level==='card'?0:1,id=i?b.chat:b.scope
+   if(!id)throw Error('请打开聊天')
+   const prefs=validatePrefs(b.prefs,raw,readPlans(g))
+   g.put('prefs'+i+':'+hash(id),prefs)
+   return {ok:true}
+  }
+  if(action==='models'){
+   if(!admin)throw Error('仅管理员可管理外部站点')
+   const site=siteInput(raw,b.site,root)
+   const models=await listModels({...savedSite({sites:[site]},{siteId:site.id,kind:site.kind},root),key:open(root,site.box)})
+   const existing=raw.sites.find(s=>s.id===site.id)
+   if(existing&&!b.site.key&&!b.site.headers&&existing.url===site.url&&existing.kind===site.kind){
+    const fresh=siteConfig(globalConfig(g),root),target=fresh.sites.find(s=>s.id===site.id)
+    if(target&&target.url===site.url&&target.kind===site.kind&&target.headerBox===site.headerBox&&target.box===site.box){target.models=models;g.put('config',fresh)}
+   }
+   return {models}
+  }
   if(action==='promptPlans'){
    const plans=readPlans(g)
    return {...plans,builtins:structuredClone(builtins),version:hash(plans)}
   }
   if(action==='savePromptPlans'){
    const plans=validatePlans(b)
+   for(const row of g.prepare("SELECT v FROM kv WHERE k LIKE 'prefs_:%'").iterate()){
+    for(const [task,id] of Object.entries(JSON.parse(row.v).plans||{}))getPlan({...plans,active:{[task]:id}},task)
+   }
    g.tx(()=>{
     if(hash(readPlans(g))!==b.version)throw Error('方案已在别处修改，请重新打开')
     g.put('promptPlans',plans)
@@ -575,7 +784,9 @@ export async function rpc(root,b,admin){
    localBindings:scope?activeFields(g.get('bindings:'+hash(scope),{})):{},
   })
   const groups=readRules(),rulesVersion=hash(groups)
-  const rows=resolveRules(groups),policies=sourcePolicies(groups)
+  const runnable=action==='start'||action==='preview'
+  const jobRules=runnable&&b.ruleId&&tasks.includes(b.kind)?{...groups,localBindings:{...groups.localBindings,[b.kind]:b.ruleId}}:groups
+  const rows=action==='health'?[]:resolveRules(jobRules),policies=sourcePolicies(jobRules)
   const queryOpts=queryOptions(groups)
   if(action==='rules')return {...groups,rulesVersion,supportsSummary:true}
   if(action==='saveRules'){
@@ -631,25 +842,56 @@ export async function rpc(root,b,admin){
    ]
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
-  if(action==='config')return {ver,admin,config:{...cfg,profiles:cfg.profiles.map(({box,...p})=>({...p,hasKey:!!box}))}}
+  if(action==='config')return {ver,admin,capabilities:['sites','nativeHide','batch','preview','health','scopes'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
    validateSchedule(b)
-   g.put('config',currentConfig({...cfg,period:b.period,delay:b.delay}))
+   g.put('config',currentConfig({...raw,period:b.period,delay:b.delay}))
    return {ok:true}
   }
   if(action==='save'){
-   const next=b.config
+   if(!b.section&&!b.config?.sites&&raw.sites.length&&raw.profiles.some(p=>p.siteId))throw Error('请更新前端并刷新后再编辑站点')
+   const next=b.section?publicConfig(raw):b.config
+   if(b.section){
+    for(const p of next.profiles)delete p.url
+    if(['sites','profiles'].includes(b.section)){
+     const item=b.item
+     if(!item?.id)throw Error('缺少编号')
+     const list=next[b.section],idx=list.findIndex(x=>x.id===item.id)
+     if(b.remove){
+      if(idx>=0)list.splice(idx,1)
+     }else{
+      if(b.section==='profiles'){
+       if(!item.name?.trim()||!item.model?.trim())throw Error('请填写模型与预设名称')
+       if(item.kind!=='st'&&!raw.sites.some(x=>x.id===item.siteId))throw Error('请先保存关联站点')
+       delete item.url
+      }
+      if(idx>=0)list[idx]=item
+      else list.unshift(item)
+     }
+    }else if(b.section==='bind')Object.assign(next,{assign:b.config.assign,extra:b.config.extra,overrides:b.config.overrides})
+    else if(b.section==='more')Object.assign(next,{options:b.config.options,locks:b.config.locks,dict:b.config.dict})
+    else throw Error('设置分组不存在')
+   }
    if(!Array.isArray(next.profiles)||!Array.isArray(next.locks))throw Error('配置格式错误')
    if(new Set(next.profiles.map(p=>p.id)).size!==next.profiles.length)throw Error('连接编号重复')
-   next.profiles=next.profiles.map(({key,box,hasKey,...p})=>{
-    if(!p.id||!['st','openai','gemini','anthropic','embed'].includes(p.kind))throw Error('无效连接')
-    if(!admin&&p.kind!=='st')throw Error('自定义服务器连接仅限酒馆管理员')
-    const old=cfg.profiles.find(x=>x.id===p.id)
-    if(!key&&old?.box&&old.url!==p.url)throw Error('地址改变后请重新输入密钥')
-    return {...p,box:key==='-'?'':key?seal(root,key):old?.box}
-   })
-   next.period??=cfg.period
-   next.delay??=cfg.delay
+   const supplied=next.sites||[]
+   siteSave(raw,next,root,admin)
+   for(const site of next.sites){
+    const input=supplied.find(x=>x.id===site.id)
+    if(Array.isArray(input?.models))site.models=input.models.filter(v=>typeof v==='string'&&v.length<=512).slice(0,10000)
+    if(Array.isArray(input?.favorites))site.favorites=input.favorites.filter(v=>typeof v==='string'&&v.length<=512)
+    if(!site.url&&b.siteMode&&(!b.section||b.section==='sites'&&b.item.id===site.id))throw Error('请填写 API 根地址')
+   }
+   const updates=new Map()
+   if(b.prefs&&b.scope&&b.chat){
+    for(const [i,id] of [b.scope,b.chat].entries())updates.set('prefs'+i+':'+hash(id),validatePrefs(b.prefs[i],next,readPlans(g)))
+   }
+   for(const row of g.prepare("SELECT k,v FROM kv WHERE k LIKE 'prefs_:%'").iterate()){
+    if(updates.has(row.k))continue
+    for(const [k,id] of Object.entries(JSON.parse(row.v).assign||{}))if(id&&!next.profiles.some(p=>p.id===id&&(p.kind==='embed')===(k==='embedding')))throw Error('角色或聊天仍绑定该预设，请先解除绑定')
+   }
+   next.period??=raw.period
+   next.delay??=raw.delay
    currentConfig(next)
    for(const p of [...next.profiles,...Object.values(next.overrides)])validateParams(p)
    validateSchedule(next)
@@ -659,13 +901,18 @@ export async function rpc(root,b,admin){
     if(!entry||(task==='embedding')!==(entry.kind==='embed'))throw Error('请检查模型与任务绑定')
    }
    checkOptions(next.options)
-   g.put('config',next);return {ok:true}
+   g.tx(()=>{
+    g.put('config',next)
+    for(const [key,val] of updates)g.put(key,val)
+   })
+   return b.section?{config:publicConfig(next),scopes:userScope(g,b.scope,b.chat)}:{ok:true}
   }
   if(action==='test'){
    if(!admin)throw Error('仅管理员可测试远程接口')
    const p=cfg.profiles.find(x=>x.id===b.profile)
    if(!p||p.kind==='st')throw Error('请在酒馆测试原生连接')
-   const c={...p,key:open(root,p.box),max:256,retries:0}
+   const ref=savedSite(raw,p,root)
+   const c={...ref,key:open(root,ref.box),max:256,retries:0}
    if(c.kind==='embed')return {text:'成功，向量维度 '+(await embed(c,['test']))[0].length}
    return {text:(await generate(c,getPlan(readPlans(g),'test').text,()=>{})).output.slice(0,300)}
   }
@@ -710,9 +957,15 @@ export async function rpc(root,b,admin){
    return job
   }
   const state=list(db),len=db.get('hashes',[]).length+state.first-1
-  if(['previewProgress','setProgress','undoProgress'].includes(action))return changeProgress(db,b,state,len,revision)
+  if(action==='health')return health(db,state,cfg,groups,b.owned,admin?profile(cfg,'embedding',root):null)
+  if(['previewProgress','setProgress','undoProgress'].includes(action)){
+   const r=changeProgress(db,b,state,len,revision)
+   if(admin&&action!=='previewProgress')void build(path,profile(cfg,'embedding',root))
+   return r
+  }
+  if(action==='sync'&&b.resumeIndex&&admin&&state.rows.length&&!locks.has(path)&&!retries.has(path))void build(path,profile(cfg,'embedding',root))
   const summary={first:state.first,until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
+  if(action==='sync'||action==='status')return {...summary,nativeHide:true,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
   if(action==='applyRedo'||action==='undoRedo'||action==='discardRedo'){
    const result=finishRedo(db,b,state,revision)
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))
@@ -761,6 +1014,7 @@ export async function rpc(root,b,admin){
    }
    if(!tasks.includes(log.kind)||!['failed','browser','interrupted'].includes(log.status))throw Error('不可重复提交')
    try{
+    log.ms=Date.now()-log.at
     log.output=String(b.text)
     if(log.status==='browser'&&b.fromProvider)log.output=await cleanOutput(log,log.output)
     commit(db,log,log.output,cfg)
@@ -769,31 +1023,45 @@ export async function rpc(root,b,admin){
     log.error=e.message;log.status='failed'
     saveLog(db,log);throw e
    }
-   if(admin&&log.kind==='small'&&!log.redo)void build(path,profile(cfg,'embedding',root))
+   if(admin&&log.kind==='small'&&!log.redo&&!log.sandbox)void build(path,profile(cfg,'embedding',root))
    return {ok:true}
   }
-  if(action==='start'){
+  if(action==='acceptTest'||action==='discardTest'){
+   const job=current(db).find(x=>x.id===b.id)
+   if(!job?.sandbox||job.status!=='staged')throw Error('试跑已失效')
+   if(action==='discardTest'){db.prepare('DELETE FROM logs WHERE id=?').run(job.id);return {ok:true}}
+   if(job.baseHash!==hash([state.until,state.table,db.get('hashes')]))throw Error('试跑后聊天或进度有变化，请重新试跑')
+   job.sandbox=false
+   delete job.staged
+   commit(db,job,job.output,cfg)
+   if(admin&&job.kind==='small')void build(path,profile(cfg,'embedding',root))
+   return {ok:true}
+  }
+  if(runnable){
    const k=b.kind
    if(!Object.hasOwn(prompts,k))throw Error('任务类型无效')
-   const c=profile(cfg,k,root)
+   const sandbox=b.sandbox===true||action==='preview'
+   const chosen=b.profileId?{...cfg,assign:{...cfg.assign,[k]:b.profileId},overrides:{}}:cfg
+   const c=profile(chosen,k,root)
    if(!c||c.kind==='embed'||(!admin&&c.kind!=='st'))throw Error('请先绑定相应的生成模型')
    const redo=b.redo!=null
-   const start=redo?b.start:state.until[k]+1,end=b.end
+   const start=(redo||sandbox)&&b.start!=null?b.start:state.until[k]+1,end=b.end
+   if(sandbox&&redo)throw Error('试跑与重做不能同时进行')
    if(redo){
     if(b.scheduled||b.revision!==revision||b.redo!==true)throw Error('重做参数无效')
     checkBatch(state,{...b,smallUntil:state.until.small})
     if(state.first&&(!Array.isArray(b.messages)||b.messages.length!==end-start+1||b.messages.some((m,i)=>m.floor!==start+i||typeof m.text!=='string'||!m.text.trim())))throw Error('重做需提供完整的原批次楼层')
    }
-   if(!Number.isInteger(end)||end<start||end>len||end-start>=(start===0?2001:2000))throw Error('楼层范围错误，请刷新')
+   if(!Number.isInteger(start)||start<state.first||!Number.isInteger(end)||end<start||end>len||end-start>=(start===0?2001:2000))throw Error('楼层范围错误，请刷新')
    if(b.start!=null&&b.start!==start)throw Error('任务进度已变化，请刷新面板')
    function checkStart(){
     if(b.scheduled){
-     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length+state.first-1)[k]
+     const next=schedule(withPrefs(globalConfig(g),scopes),state.until,db.get('hashes',[]).length+state.first-1)[k]
      if(!next.ready||next.end!==end)throw Error('尚未到触发楼层或周期已变动')
     }
     const busy=current(db).find(x=>x.kind===k&&(x.status==='running'||(x.status==='browser'&&Date.now()-x.at<1200000)))
     if(!busy)return
-    if(b.scheduled&&!busy.redo)return {id:busy.id}
+    if(b.scheduled&&!busy.redo&&!busy.sandbox)return {id:busy.id}
     throw Error('同类任务正在运行')
    }
    const pending=checkStart()
@@ -809,7 +1077,7 @@ export async function rpc(root,b,admin){
     if(input.length!==expected.length||input.some((m,i)=>m.floor!==expected[i]||m.speaker!==(sources[m.floor]==='u'?'user':'ai')||typeof m.text!=='string'||!m.text.trim()))throw Error('楼层或来源已变化，请刷新面板')
     included=expected.filter(i=>i>=start)
     if(!included.length){
-     if(redo)throw Error('当前来源设置已排除这批全部消息，保留旧记忆')
+     if(redo||sandbox)throw Error('本批消息已全部排除，没有可以处理的正文')
      const job={id:randomUUID(),kind:k,start,end,at:Date.now(),status:'done',revision,prompt:'本批已全部排除，未调用模型。',output:'',skipped:true}
      db.tx(()=>{
       db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run('skip_'+k,start,end,'null')
@@ -818,12 +1086,20 @@ export async function rpc(root,b,admin){
      return {id:job.id}
     }
    }else input=input.filter(m=>m.speaker!=='user'||policies[k].user)
-   const plan=getPlan(readPlans(g),k)
+   const plans=readPlans(g)
+   const id=b.planId||cfg.plans[k]
+   if(id)plans.active[k]=id
+   const plan=getPlan(plans,k)
    const prompt=await promptFor(k,cfg,state,start,end,input,rows,plan)
    if(revision!==db.get('revision',0)||list(db).until[k]!==state.until[k]||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
+   if(action==='preview'){
+    const body=c.kind==='st'?{messages:[{role:'user',content:prompt}],max_tokens:c.max||4096,stream:c.stream!==false,...sampling(c)}:request(c,prompt).body
+    const filtered=JSON.parse(JSON.stringify(body,(key,v)=>/api.?key|token$|secret|auth|password|cookie/i.test(key)?'***':v))
+    return {body:filtered,model:c.model,plan:plan.name,prompt,included:included||input.map(x=>x.floor),before:input.reduce((n,x)=>n+x.text.length,0),after:JSON.parse(prompt.split('\n').at(-1)).messages.reduce((n,x)=>n+x.text.length,0)}
+   }
    const raced=checkStart()
    if(raced)return raced
-   const job={planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
+   const job={...(sandbox?{sandbox:true,options:{profileId:b.profileId,planId:b.planId,ruleId:b.ruleId},baseHash:hash([state.until,state.table,db.get('hashes')])}:{}),planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
    saveLog(db,job)
    if(c.kind==='st')return {id:job.id,prompt:job.prompt,profile:c.model,max:c.max,stream:c.stream,sampling:sampling(c)}
    live.set(job.id,job);void run(path,job,c,cfg,root)

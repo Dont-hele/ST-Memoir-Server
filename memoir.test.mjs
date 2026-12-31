@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.9')
+ assert.equal(r.ver,'0.1.0-alpha.10')
 })
 
 import {createServer} from 'node:http'
@@ -769,4 +769,76 @@ test('event count follows the material while retrieval only limits distinct pare
  assert.equal(parse('<Memory>'+events.join('')+'</Memory>','small').items.length,35)
  const rows=[{id:'E1',content:'寻找失物'.repeat(2000),tags:[['事件','寻找失物']],floors:[0]}]
  assert.equal(recall({rows,query:'寻找失物',opts:{min:1,budget:1}}).chosen.length,1)
+})
+
+test('independent site and preset writes, scoped binding and encrypted model listing',async t=>{
+ const call=makeState(t)
+ const requests=[]
+ const server=createServer(async(req,res)=>{
+  requests.push([req.url,req.headers.authorization,req.headers['x-custom']])
+  res.end(JSON.stringify({data:[{id:'z'},{id:'z'},{id:'a'}]}))
+ })
+ server.listen(0,'127.0.0.1')
+ await new Promise(resolve=>server.once('listening',resolve))
+ t.after(()=>{server.closeAllConnections();server.close()})
+ const site={name:'测试',id:'s',kind:'openai',url:'http://127.0.0.1:'+server.address().port+'/v1'}
+ const save=(section,item,remove=false)=>call('save',{section,item,remove,siteMode:true})
+ const preset={id:'g',kind:'openai',name:'生成',model:'z',siteId:'s',temperature:0}
+ await assert.rejects(save('profiles',preset),/保存关联站点/)
+ const r=await save('sites',{...site,key:'testsecret',headers:'{"X-Custom":"testheader"}'})
+ assert.equal(r.config.profiles.length,0)
+ assert.doesNotMatch(JSON.stringify(r),/testsecret|testheader/)
+ assert.deepEqual((await call('models',{site})).models,['a','z'])
+ assert.deepEqual(requests,[['/v1/models','Bearer testsecret','testheader']])
+ await save('profiles',preset)
+ await save('sites',{...site,name:'新名称'})
+ const config=(await call('config')).config
+ assert.equal(config.profiles[0].temperature,0)
+ assert.equal(config.sites[0].hasKey,true)
+ assert.deepEqual(config.sites[0].models,['a','z'])
+ await assert.rejects(save('sites',{...site,url:'https://example.org/v1'}),/重新输入/)
+ await assert.rejects(save('sites',site,true),/关联/)
+ const scope='card/'
+ await call('save',{section:'bind',scope,config,prefs:[{period:{small:2},assign:{small:'g'}},{delay:{small:1}}]})
+ const s=await call('syncNative',{...native('aaaa'),scope})
+ assert.equal(s.plan.small.trigger,3)
+ assert.equal(s.plan.small.ready,true)
+ assert.equal((await call('status',{scope,chat:'other'})).plan.small.trigger,2)
+ assert.equal((await call('status',{chat:'unrelated'})).plan.small.trigger,20)
+ await assert.rejects(save('profiles',preset,true),/解除绑定/)
+ await assert.rejects(call('save',{section:'bind',scope,config,prefs:[{}, {period:{small:0}}]}))
+ assert.equal((await call('status',{scope})).plan.small.trigger,3)
+})
+test('preview and staged test do not write memory, stale acceptance rejected',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const job={kind:'small',start:1,end:2,messages:rawInputs([1,2]),sandbox:true}
+ const view=await call('preview',job)
+ assert.equal(view.model,'fake')
+ assert.equal(view.after,6)
+ assert.equal((await call('logs')).length,0)
+ const {id}=await call('start',job)
+ await call('repair',{id,text})
+ const log=await call('log',{id})
+ assert.equal(log.status,'staged')
+ assert.equal(log.staged.after.length,3)
+ assert.equal((await call('data')).rows.length,0)
+ await call('acceptTest',{id})
+ assert.equal((await call('data')).rows.length,3)
+ await assert.rejects(call('acceptTest',{id}))
+ const j=await call('start',{...job,kind:'table'})
+ await call('repair',{id:j.id,text:'<Operations>UPDATE|时空>时间|傍晚</Operations>'})
+ await call('sync',{hashes:['1','2','3']})
+ await assert.rejects(call('acceptTest',{id:j.id}),/变化/)
+ await call('discardTest',{id:j.id})
+ assert.equal((await call('data')).until.table,0)
+})
+test('health reports missing model, duplicate event, uncovered hidden floors and empty table locally',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',memory(thing('1','送信'),thing('2','送信')))
+ const r=await call('health',{owned:[3]})
+ assert.equal(r.covered,2)
+ assert.equal(r.events,2)
+ for(const issue of ['疑似重复事件','拾忆隐藏了未覆盖内容','向量化 未就绪','记忆表格为空'])assert.ok(r.notes.some(x=>x.title===issue))
+ assert.equal((await call('data')).rows.length,2)
 })
