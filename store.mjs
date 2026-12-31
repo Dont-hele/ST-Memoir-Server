@@ -6,7 +6,7 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,floors,lines,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.3'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.4'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -44,8 +44,35 @@ function schema(db){
  CREATE TABLE IF NOT EXISTS logs(id TEXT PRIMARY KEY,at INTEGER,entry TEXT);`)
  return db
 }
+const tasks=['table','small','large']
+const noDelay={table:0,small:0,large:0}
 function globalConfig(db){
- return db.get('config',{profiles:[],assign:{},options:{},period:{table:10,small:20,large:100},dict:'',locks:[],extra:{},overrides:{}})
+ const cfg=db.get('config',{profiles:[],assign:{},options:{},period:{table:10,small:20,large:100},dict:'',locks:[],extra:{},overrides:{}})
+ return {...cfg,delay:{...noDelay,...cfg.delay}}
+}
+function validateSchedule(cfg){
+ for(const k of tasks){
+  if(!Number.isInteger(cfg.period?.[k])||cfg.period[k]<1||cfg.period[k]>2000)throw Error('周期应为 1 至 2000 的整数')
+  if(!Number.isSafeInteger(cfg.delay?.[k])||cfg.delay[k]<0)throw Error('顺延应为非负整数')
+ }
+}
+// Grid boundaries stay anchored to floor 1 even after a partial manual run.
+// Delays shift the trigger only. Large summaries also need committed events.
+function schedule(cfg,until,len){
+ const plan={}
+ for(const k of tasks){
+  const period=cfg.period[k],delay=cfg.delay[k]
+  const start=until[k]+1,end=Math.ceil(start/period)*period
+  const trigger=end+delay
+  const coverage=k==='large'?until.small:len
+  const manualEnd=Math.min(end,coverage)
+  const reachable=k==='large'?plan.small.projected:len
+  const last=Math.floor(Math.min(len-delay,reachable)/period)*period
+  const count=cfg.assign[k]?Math.max(0,Math.floor((last-end)/period)+1):0
+  const projected=count?last:until[k]
+  plan[k]={start,end,trigger,manualEnd,count,projected,ready:count>0&&coverage>=end}
+ }
+ return plan
 }
 function profile(cfg,kind,root){
  const c=cfg.profiles.find(x=>x.id===cfg.assign[kind])
@@ -286,6 +313,11 @@ export async function rpc(root,b,admin){
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
   if(action==='config')return {ver,admin,config:{...cfg,profiles:cfg.profiles.map(({box,...p})=>({...p,hasKey:!!box}))}}
+  if(action==='saveSchedule'){
+   validateSchedule(b)
+   g.put('config',{...cfg,period:b.period,delay:b.delay})
+   return {ok:true}
+  }
   if(action==='save'){
    const next=b.config
    if(!Array.isArray(next.profiles)||!Array.isArray(next.locks))throw Error('配置格式错误')
@@ -297,7 +329,9 @@ export async function rpc(root,b,admin){
     if(!key&&old?.box&&old.url!==p.url)throw Error('地址改变后请重新输入密钥')
     return {...p,box:key==='-'?'':key?seal(root,key):old?.box}
    })
-   for(const k of ['table','small','large'])if(!Number.isInteger(next.period[k])||next.period[k]<1||next.period[k]>2000)throw Error('周期应为 1 至 2000')
+   next.period??=cfg.period
+   next.delay??=cfg.delay
+   validateSchedule(next)
    for(const [task,id] of Object.entries(next.assign)){
     if(!id)continue
     const entry=next.profiles.find(p=>p.id===id)
@@ -349,7 +383,7 @@ export async function rpc(root,b,admin){
   }
   const state=list(db),len=db.get('hashes',[]).length
   const summary={until:state.until,revision,len,counts:['E','D','T'].map(k=>state.rows.filter(r=>r.id.startsWith(k)).length),index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,rulesVersion,cleanQuery:!!applicable(rows,'query').length}
+  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),rulesVersion,cleanQuery:!!applicable(rows,'query').length}
   if(action==='data')return {...state,...summary,localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
   if(action==='edit'){
    const original=state.rows.find(x=>x.id===b.id)
@@ -411,10 +445,23 @@ export async function rpc(root,b,admin){
    if(!c||c.kind==='embed'||(!admin&&c.kind!=='st'))throw Error('请先绑定相应的生成模型')
    const start=state.until[k]+1,end=b.end
    if(!Number.isInteger(end)||end<start||end>len||end-start>=2000)throw Error('楼层范围错误，请刷新')
-   if(current(db).some(x=>x.kind===k&&x.status==='running'))throw Error('同类任务正在运行')
+   if(b.start!=null&&b.start!==start)throw Error('任务进度已变化，请刷新面板')
+   function checkStart(){
+    if(b.scheduled){
+     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length)[k]
+     if(!next.ready||next.end!==end)throw Error('尚未到触发楼层或周期已变动')
+    }
+    const busy=current(db).find(x=>x.kind===k&&(x.status==='running'||(x.status==='browser'&&Date.now()-x.at<1200000)))
+    if(!busy)return
+    if(b.scheduled)return {id:busy.id}
+    throw Error('同类任务正在运行')
+   }
+   const pending=checkStart()
+   if(pending)return pending
    const prompt=await promptFor(k,cfg,state,start,end,b.messages,rows)
    if(revision!==db.get('revision',0)||list(db).until[k]+1!==start||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
-   if(current(db).some(x=>x.kind===k&&x.status==='running'))throw Error('同类任务正在运行')
+   const raced=checkStart()
+   if(raced)return raced
    const job={id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:c.kind==='st'?'browser':'running',prompt,outputRules:applicable(rows,'output')}
    saveLog(db,job)
    if(c.kind==='st')return {id:job.id,prompt:job.prompt,profile:c.model,max:c.max,stream:c.stream}

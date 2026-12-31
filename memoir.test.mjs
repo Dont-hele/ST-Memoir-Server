@@ -123,7 +123,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.3')
+ assert.equal(r.ver,'0.1.0-alpha.4')
 })
 
 import {createServer} from 'node:http'
@@ -317,4 +317,59 @@ test('card bindings override global, survive rename and protect against dangling
  assert.equal(await query(other),example)
  await call('saveRules',{...await read(scope),scope,presets:presets.slice(0,1),localBindings:{}})
  assert.equal(await query(scope),'前后')
+})
+const history=n=>({hashes:Array.from({length:n},(_,i)=>String(i+1))})
+test('custom offsets shift only triggers; 22, 42 and 62 each cover exactly twenty floors',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ assert.deepEqual((await call('config')).config.delay,{table:0,small:0,large:0})
+ const period={table:7,small:20,large:40},delay={table:3,small:2,large:1}
+ await call('saveSchedule',{period,delay})
+ assert.deepEqual((await call('config')).config.delay,delay)
+ for(const end of [20,40,60]){
+  const start=end-19
+  const before=await call('sync',history(end+1))
+  assert.equal(before.plan.small.trigger,end+2)
+  assert.equal(before.plan.small.ready,false)
+  if(end===40)assert.equal(before.plan.large.ready,false)
+  const batch={kind:'small',start,end,scheduled:true}
+  await assert.rejects(call('start',batch),/触发/)
+  const at=await call('sync',history(end+2))
+  assert.equal(at.plan.small.ready,true)
+  assert.equal(at.plan.small.count,1)
+  assert.equal(at.plan.small.start,start)
+  assert.equal(at.plan.small.end,end)
+  assert.equal(at.plan.table.count,Math.floor((end+2-3)/7))
+  const job=await call('start',batch)
+  const again=await call('start',batch)
+  assert.deepEqual(again,{id:job.id})
+  await call('repair',{id:job.id,text:text.replace('1-2',start+'-'+end)})
+  const after=await call('status')
+  assert.equal(after.until.small,end)
+  assert.equal(after.plan.small.trigger,end+22)
+  assert.equal(after.plan.large.ready,end>=40)
+ }
+})
+test('no cumulative drift on manual partial batch or period change, offsets are independent',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('small',text)
+ const period={small:6,table:4,large:8},delay={small:9,table:0,large:4}
+ await call('saveSchedule',{period,delay})
+ const first=await call('sync',history(14))
+ assert.equal(first.plan.small.start,3)
+ assert.equal(first.plan.small.end,6)
+ assert.equal(first.plan.small.ready,false)
+ assert.equal(first.plan.table.count,3)
+ assert.equal(first.plan.large.count,0)
+ const next=await call('sync',history(21))
+ assert.equal(next.plan.small.count,2)
+ assert.equal(next.plan.large.count,1)
+ assert.equal(next.plan.large.ready,false)
+ for(const bad of [-1,0.5,null,'2'])await assert.rejects(call('saveSchedule',{period,delay:{...delay,table:bad}}),/顺延/)
+ await assert.rejects(call('saveSchedule',{period:{...period,table:0},delay}),/周期/)
+ const {config}=await call('config')
+ delete config.period;delete config.delay
+ await call('save',{config})
+ assert.deepEqual((await call('config')).config.delay,delay)
+ assert.deepEqual((await call('config')).config.period,period)
 })
