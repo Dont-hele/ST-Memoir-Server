@@ -5,16 +5,22 @@ function base(c){
  if(u.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(u.hostname))throw Error('远程服务需使用 HTTPS')
  return u.href.replace(/\/+$/,'')
 }
+export function sampling(c,gemini=false){
+ const result={}
+ for(const [name,key] of [['temperature','temperature'],['topP','top_p'],['topK','top_k']]){
+  if(Number.isFinite(c[name]))result[gemini?name:key]=c[name]
+ }
+ return result
+}
 export function request(c,prompt){
  const gen=c.kind==='gemini',claude=c.kind==='anthropic',stream=c.stream!==false
- const config={max_tokens:c.max||4096}
- if(typeof c.temperature==='number')config.temperature=c.temperature
+ const config={max_tokens:c.max||4096,...sampling(c)}
  const headers={'content-type':'application/json'}
  let path,body
  if(gen){
   headers['x-goog-api-key']=c.key
   path='/models/'+encodeURIComponent(c.model)+(stream?':streamGenerateContent?alt=sse':':generateContent')
-  body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:config.max_tokens,temperature:config.temperature}}
+  body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:config.max_tokens,...sampling(c,true)}}
  }else{
   if(claude){headers['x-api-key']=c.key;headers['anthropic-version']='2023-06-01';path='/messages'}
   else{if(c.key)headers.Authorization='Bearer '+c.key;path='/chat/completions'}
@@ -23,7 +29,7 @@ export function request(c,prompt){
  return {headers,path,body}
 }
 async function post(c,{headers,path,body}){
- const res=await fetch(base(c)+path,{method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(Math.min(600000,Math.max(1000,(c.timeout||180)*1000)))})
+ const res=await fetch(base(c)+path,{method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal:c.signal})
  if(!res.ok)throw Object.assign(Error('模型请求 HTTP '+res.status),{retry:res.status===429||res.status>=500})
  return res
 }

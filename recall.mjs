@@ -194,8 +194,7 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
   if(!e.details.some(d=>d.content===r.content))e.details.push({...s,content:r.content})
  }
  const pool=[...events.values()],chosen=[],covered=new Set(),skipped=[]
- const min=opts.min??42,limit=Math.min(25,opts.limit??25),budget=opts.budget||Infinity
- let used=0
+ const min=opts.min??42,limit=Math.min(25,opts.limit??25)
  while(pool.length&&chosen.length<limit){
   for(const c of pool){
    let redundancy=0
@@ -216,9 +215,7 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
   const out={时间:[field('日期'),field('时间')].filter(Boolean).join(' '),地点:field('地点'),天气:field('天气'),总结:c.item.content}
   for(const k in out)if(!out[k])delete out[k]
   if(c.details.length)out.细节=c.details.map(d=>d.content)
-  const cost=yaml([out]).length+1
-  if(used+cost>budget){skipped.push({...c,reason:'字符预算'});continue}
-  used+=cost;c.out=out;chosen.push(c);for(const f of c.item.floors)covered.add(f)
+  c.out=out;chosen.push(c);for(const f of c.item.floors)covered.add(f)
  }
  const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0])
  // Undated memories keep their floor slots. Sort the dated slots by story date and clock.

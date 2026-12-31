@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.8')
+ assert.equal(r.ver,'0.1.0-alpha.9')
 })
 
 import {createServer} from 'node:http'
@@ -689,4 +689,84 @@ test('query count defaults and validation, disabled or absent extractors and emp
  assert.equal(result.yaml,'')
  assert.equal(typeof result.table,'string')
  assert.equal(await call('record'),null)
+})
+
+test('builtins remain read only, independent selectors, stale writes, custom task dispatch and reset',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const read=()=>call('promptPlans')
+ const first=await read()
+ const builtin=first.builtins.find(p=>p.id==='natural')
+ assert.equal(first.active.small,'natural')
+ assert.match(builtin.text,/不预设 Thing 数量/)
+ assert.match(builtin.text,/80 个汉字/)
+ const custom={id:'p1',task:'small',name:'个人小总结',text:'只记录事件 {{start}} 至 {{end}}'}
+ for(const bad of [{id:'classic'},{name:builtin.name},{task:'invalid'},{text:'  '}]){
+  await assert.rejects(call('savePromptPlans',{...first,custom:[{...custom,...bad}]}))
+ }
+ const draft={...first,builtins:[],active:{...first.active,small:'p1'},custom:[custom]}
+ await call('savePromptPlans',draft)
+ await assert.rejects(call('savePromptPlans',first),/别处/)
+ const after=await read()
+ assert.deepEqual(after.builtins,first.builtins)
+ await assert.rejects(call('savePromptPlans',{...after,custom:[]}),/有效/)
+ await assert.rejects(call('savePromptPlans',{...after,active:{...after.active,table:'p1'}}),/有效/)
+ const {config}=await call('config')
+ config.extra.small='补充说明'
+ await call('save',{config})
+ const s=await call('start',{kind:'small',end:2,messages:[]})
+ assert.match(s.prompt,/^只记录事件 1 至 2\n补充说明\n\{"prior"/)
+ assert.equal((await call('log',{id:s.id})).planName,'个人小总结')
+ await call('repair',{id:s.id,text})
+ const table=await call('start',{kind:'table',end:2,messages:[]})
+ assert.match(table.prompt,/^根据指定楼层增量更新表格/)
+ await call('repair',{id:table.id,text:'<Operations>NOOP</Operations>'})
+ await call('savePromptPlans',{...after,active:first.active,custom:[]})
+ const redo=await call('start',redoArgs(1,2))
+ assert.match(redo.prompt,/自然分片/)
+ assert.doesNotMatch(redo.prompt,/\{\{start\}\}/)
+})
+test('sampling controls retain zero, support aliases and honor task overrides without a timeout or budget',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const {config}=await call('config')
+ Object.assign(config.profiles[0],{temperature:0,top_k:30,top_p:0.9,timeout:22})
+ config.overrides={small:{max:9000,topK:0,topP:0.5,timeout:80,stream:false}}
+ config.options.budget=1
+ await call('save',{config})
+ const saved=(await call('config')).config
+ assert.equal(saved.profiles[0].timeout,undefined)
+ assert.equal(saved.overrides.small.timeout,undefined)
+ assert.equal(saved.options.budget,undefined)
+ const job=await call('start',{kind:'small',end:2,messages:[]})
+ assert.deepEqual(job.sampling,{temperature:0,top_k:0,top_p:0.5})
+ assert.equal(job.max,9000)
+ assert.equal(job.stream,false)
+ const tab=await call('start',{kind:'table',end:2,messages:[]})
+ assert.deepEqual(tab.sampling,{temperature:0,top_k:30,top_p:.9})
+ for(const bad of [{max:0},{temperature:-1},{topP:1.01},{topK:1.5},{batch:33},{retries:4}]){
+  await assert.rejects(call('save',{config:{...saved,profiles:[{...saved.profiles[0],...bad}]}}))
+ }
+})
+test('provider request mapping for blank and explicit sampling fields',()=>{
+ for(const kind of ['openai','anthropic','gemini']){
+  const gen=kind==='gemini'
+  const params=values=>{
+   const {body}=request({kind,model:'test',...values},'x')
+   return gen?body.generationConfig:body
+  }
+  const empty=params({})
+  for(const key of ['temperature','topP','topK','top_k','top_p'])assert.ok(!(key in empty))
+  const options=params({max:8000,temperature:0,topP:.9,topK:40})
+  assert.equal(options.temperature,0)
+  assert.equal(options[gen?'topP':'top_p'],.9)
+  assert.equal(options[gen?'topK':'top_k'],40)
+  assert.equal(options[gen?'maxOutputTokens':'max_tokens'],8000)
+ }
+})
+test('event count follows the material while retrieval only limits distinct parents',()=>{
+ const events=Array.from({length:35},(_,i)=>'<Thing><Floor>0</Floor><Tag>事件|寻找</Tag><Content>寻找第'+i+'件物品</Content></Thing>')
+ assert.equal(parse('<Memory>'+events.join('')+'</Memory>','small').items.length,35)
+ const rows=[{id:'E1',content:'寻找失物'.repeat(2000),tags:[['事件','寻找失物']],floors:[0]}]
+ assert.equal(recall({rows,query:'寻找失物',opts:{min:1,budget:1}}).chosen.length,1)
 })
