@@ -99,10 +99,13 @@ export async function transform(rows,stage,entries){
   worker.once('exit',()=>finish({error:'正则处理提前退出'}))
  })
 }
-export async function cleanInputs(rows,stage,entries){
- const results=await transform(rows,stage,entries)
+export async function cleanInputs(rows,stage,entries,rawOpening=true){
+ const bypass=m=>rawOpening&&m.floor===0&&['table','small'].includes(stage)
+ const pending=entries.filter(m=>!bypass(m))
+ const results=pending.length?await transform(rows,stage,pending):[]
+ let cursor=0
  return entries.map((entry,i)=>{
-  const value=results[i].text
+  const value=bypass(entry)?entry.text:results[cursor++].text
   if(stage!=='query'&&!value.trim()&&entry.text.trim())throw Error('清洗后无正文 · '+(entry.floor!=null?'第 '+entry.floor+' 楼':'第 '+(i+1)+' 段')+'，任务已暂停，请检查提取规则')
   return {...entry,text:value}
  })
@@ -155,6 +158,10 @@ export function presetConfig(value={}){
    if(!(key in obj))continue
    if(!Number.isInteger(obj[key])||obj[key]<0||obj[key]>20)throw Error('召回条数请填 0–20 的整数')
    result[key]=obj[key]
+  }
+  if('rawOpening' in obj){
+   if(typeof obj.rawOpening!=='boolean')throw Error('请检查开场白清洗开关')
+   result.rawOpening=obj.rawOpening
   }
   if('bodyFallback' in obj){
    if(typeof obj.bodyFallback!=='boolean')throw Error('检查正文回退开关')

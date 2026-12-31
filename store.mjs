@@ -7,7 +7,7 @@ import {empty,prompts,parse,change,yaml} from './protocol.mjs'
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed,sampling,base,listModels,request} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.11'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.12'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -82,6 +82,23 @@ function siteConfig(cfg,root){
   const site=cfg.sites.find(s=>s.id===p.siteId)
   if(site)p.url=site.url
  }
+ // Stable IDs let an unsaved migration survive multiple reads and preserve scoped assignments.
+ for(const site of [...cfg.sites]){
+  if(site.purpose)continue
+  const refs=cfg.profiles.filter(p=>p.siteId===site.id)
+  const vectors=refs.filter(p=>p.kind==='embed')
+  site.purpose='llm'
+  if(!vectors.length)continue
+  let target=site
+  if(vectors.length!==refs.length){
+   let id=site.id+'_embedding'
+   while(cfg.sites.some(s=>s.id===id))id+='_'
+   target={...site,id}
+   cfg.sites.push(target)
+   for(const p of vectors)p.siteId=id
+  }
+  target.purpose='embedding';target.kind='openai'
+ }
  return cfg
 }
 function savedSite(cfg,p,root){
@@ -99,10 +116,13 @@ function siteInput(cfg,item,root){
  const {id,name,url,kind,key,headers}=item
  if(!id||typeof id!=='string'||!['openai','gemini','anthropic'].includes(kind))throw Error('站点配置无效')
  const prev=cfg.sites.find(s=>s.id===id)
+ const purpose=item.purpose??prev?.purpose??'llm'
+ if(!['embedding','llm'].includes(purpose)||prev?.purpose&&prev.purpose!==purpose)throw Error('不能改变站点用途')
+ if(purpose==='embedding'&&kind!=='openai')throw Error('向量站点仅支持 OpenAI 兼容 Embedding')
  const address=typeof url==='string'?url.trim().replace(/\/+$/,''):''
  if(address)base({url:address})
  if(prev&&prev.url?.replace(/\/+$/,'')!==address&&((prev.box&&!key)||(prev.headerBox&&!headers)))throw Error('地址改变后请重新输入密钥及自定义请求头，输入 - 清除')
- const next={id,kind,url:address,name:String(name||'未命名站点').trim(),box:key==='-'?'':key?seal(root,key):prev?.box,headerBox:prev?.headerBox}
+ const next={id,kind,purpose,url:address,name:String(name||'未命名站点').trim(),box:key==='-'?'':key?seal(root,key):prev?.box,headerBox:prev?.headerBox}
  if(headers){
   if(headers==='-')next.headerBox=''
   else{
@@ -127,11 +147,12 @@ function siteSave(cfg,next,root,admin){
   if(!p.siteId){
    const old=cfg.profiles.find(x=>x.id===p.id)
    p.siteId=old?.siteId||'site_'+p.id
-   const s=siteInput(cfg,{...p,id:p.siteId,key,kind:p.kind==='embed'?'openai':p.kind},root)
+   const s=siteInput(cfg,{...p,id:p.siteId,key,purpose:p.kind==='embed'?'embedding':'llm',kind:p.kind==='embed'?'openai':p.kind},root)
    if(!next.sites.some(x=>x.id===s.id))next.sites.push(s)
   }
   const site=next.sites.find(x=>x.id===p.siteId)
   if(!site)throw Error('站点仍有预设关联，或尚未保存')
+  if((site.purpose==='embedding')!==(p.kind==='embed'))throw Error('站点与模型预设用途不匹配')
   if(p.url&&p.url.replace(/\/+$/,'')!==site.url)throw Error('站点地址改变后请重新输入密钥，或检查站点绑定')
   if(p.body!=null){
    if(/"(?:api[_-]?key|secret|password|access[_-]?token|authorization|cookie)"\s*:/i.test(JSON.stringify(p.body)))throw Error('请将鉴权信息填写在站点设置中')
@@ -221,13 +242,10 @@ function list(db){
   else if(kind==='small'){
    state.batches.push({start:row.lo,end:row.hi,events:data.filter(r=>!r.parent).map(r=>r.id),details:data.filter(r=>r.parent).length})
    state.rows.push(...data)
-   // Only actually summarized messages are eligible for hiding.
-   const sources=new Set(data.filter(r=>!r.parent).flatMap(r=>r.floors))
-   for(const floor of [...sources].sort((a,b)=>a-b)){
-    const prev=state.covered.at(-1)
-    if(prev&&prev[1]+1===floor)prev[1]=floor
-    else state.covered.push([floor,floor])
-   }
+   // Hiding follows committed intervals. Source attribution remains sparse.
+   const prev=state.covered.at(-1)
+   if(prev&&prev[1]+1===row.lo)prev[1]=row.hi
+   else state.covered.push([row.lo,row.hi])
   }
   else if(kind==='large'){
    for(const s of data.items)stories.set(s.id,s)
@@ -321,7 +339,7 @@ function upgradeFloors(db,{hashes,legacyFloors}){
   const lost=rows.filter(r=>r.hi>n)
   if(lost.length){
    db.put('archive',{at:Date.now(),common:n,legacy:true,batches:lost.map(r=>({...r,payload:JSON.parse(r.payload)}))})
-   db.prepare('DELETE FROM batches WHERE hi>?').run(last)
+   db.prepare('DELETE FROM batches WHERE hi>?').run(n)
   }
   const pos=i=>legacyFloors[i-1]
   const update=db.prepare('UPDATE batches SET lo=?,hi=?,payload=? WHERE id=?')
@@ -409,9 +427,9 @@ function validatePlans(b){
  }
  return plans
 }
-async function promptFor(kind,cfg,state,start,end,messages,rows,plan){
+async function promptFor(kind,cfg,state,start,end,messages,rows,plan,rawOpening){
  const prior=state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start)
- const input=await cleanInputs(rows,kind,messages||[])
+ const input=await cleanInputs(rows,kind,messages||[],rawOpening)
  messages=input.map(({floor,name,text})=>({floor,name,text}))
  const sequence=renderPlan(plan,{start,end,messages,prior,table:state.table,locked:cfg.locks,extra:cfg.extra?.[kind]||''})
  const prompt=plan.messages?sequence.map(m=>'['+m.role+']\n'+m.content).join('\n\n'):sequence[0].content
@@ -431,7 +449,7 @@ export function commit(db,job,text,cfg){
  if(kind==='table')data=change(state.table,parsed.items.flat(),cfg.locks)
  if(kind==='small'){
   data=[]
-  // The request snapshot owns coverage, including gaps from excluded sources.
+  // Keep sparse provenance separate from the continuous hiding interval.
   // Older plans may emit Floor. Ignore it even when present.
   const f=job.included??Array.from({length:end-start+1},(_,i)=>start+i)
   if(!f.length||f.some((n,i)=>!Number.isInteger(n)||n<start||n>end||i>0&&n<=f[i-1]))throw Error('批次来源无效，请重新执行')
@@ -592,49 +610,92 @@ function vectorCache(db,c,rows){
  }
  return vectors
 }
-const retries=new Map()
-async function build(path,c,attempt=0){
+const retries=new Map(),runningKeys=new Map()
+const documents=(c,r)=>vectorText(r).map(text=>(c.docPrefix||'')+text)
+function vectorInfo(db,path,c,rows){
+ if(c?.kind!=='embed')return {bound:false}
+ const current=runningKeys.get(path),failed=db.get('vectorFailures',{})
+ const present=new Set(db.prepare('SELECT k,length(v) bytes FROM vectors').all().filter(x=>x.bytes>0&&x.bytes%8===0&&(!c.dimensions||x.bytes===8*c.dimensions)).map(x=>x.k))
+ const status={}
+ for(const r of rows){
+  const key=vk(c,r)
+  status[r.id]=present.has(key)?{state:'ready'}:current?.has(key)?{state:'running'}:failed[key]?{state:'failed',error:failed[key]}:{state:'pending'}
+ }
+ return {bound:true,model:c.model,prefix:c.docPrefix||'',busy:locks.has(path),scheduled:retries.has(path),status}
+}
+// An ordinary update fills new keys. Manual retries select only current failures.
+async function build(path,c,mode='pending',attempt=0){
  if(!c||c.kind!=='embed')return
  clearTimeout(retries.get(path));retries.delete(path)
  if(locks.has(path)){queued.set(path,c);return}
  locks.add(path)
  const db=schema(database(path))
  try{
-  const all=list(db).rows
-  const allowed=new Set(all.map(r=>vk(c,r)))
-  // The cache is scoped to the selected embedding settings. Purge unreferenced entries.
-  const read=db.prepare('SELECT k,length(v) bytes FROM vectors'),drop=db.prepare('DELETE FROM vectors WHERE k=?')
-  const present=new Set()
+  const entries=new Map(list(db).rows.map(r=>[vk(c,r),r]))
+  const present=new Set(),failures=db.get('vectorFailures',{})
+  const drop=db.prepare('DELETE FROM vectors WHERE k=?')
   let dim=c.dimensions
   db.tx(()=>{
-   for(const {k,bytes} of read.all()){
-    if(allowed.has(k)&&bytes>0&&bytes%8===0&&(!dim||dim===bytes/8)){present.add(k);dim=bytes/8}
-    else if(!allowed.has(k)||bytes)drop.run(k)
+   for(const {k,bytes} of db.prepare('SELECT k,length(v) bytes FROM vectors').all()){
+    if(entries.has(k)&&bytes>0&&bytes%8===0&&(!dim||dim===bytes/8)){present.add(k);dim=bytes/8}
+    else drop.run(k)
    }
+   for(const k of Object.keys(failures))if(!entries.has(k)||present.has(k))delete failures[k]
+   db.put('vectorFailures',failures)
   })
-  const rows=[...new Map(all.filter(r=>!present.has(vk(c,r))).map(r=>[vk(c,r),r])).values()]
-  const total=present.size+rows.length
+  const keys=[...entries.keys()].filter(k=>!present.has(k)&&(mode==='all'||(mode==='pending'?!failures[k]:failures[k]&&mode.has(k))))
+  const active=new Set(keys),again=new Set()
+  runningKeys.set(path,active)
   const revision=db.get('revision',0)
-  db.put('indexStatus','正在更新向量')
-  while(rows.length){
-   const batch=rows.splice(0,Math.min(32,Math.max(1,c.batch||8)))
-   db.put('indexStatus','向量化中 · '+(total-rows.length-batch.length)+' / '+total)
-   const V=await embed(c,batch.flatMap(vectorText).map(s=>(c.docPrefix||'')+s))
-   if(dim&&V[0].length!==dim)throw Error('模型返回维度已改变，请核对预设')
-   dim=V[0].length
-   if(revision!==db.get('revision',0))throw Error('分支已改变，请重新构建向量')
-   db.tx(()=>batch.forEach((r,i)=>db.prepare('INSERT OR REPLACE INTO vectors VALUES(?,?)').run(vk(c,r),new Float32Array([...V[2*i],...V[2*i+1]]))))
+  const stale=()=>revision!==db.get('revision',0)||queued.has(path)&&ns(queued.get(path))!==ns(c)
+  const insert=db.prepare('INSERT OR REPLACE INTO vectors VALUES(?,?)')
+  while(keys.length){
+   const batch=keys.splice(0,Math.min(32,Math.max(1,c.batch||8)))
+   db.put('indexStatus','向量化中 · '+present.size+' / '+entries.size)
+   let V
+   try{
+    V=await embed({...c,signal:AbortSignal.timeout(120000)},batch.flatMap(k=>documents(c,entries.get(k))),true)
+    const sizes=new Set(V.filter(Boolean).map(v=>v.length))
+    if(!dim&&sizes.size>1)throw Error('模型返回维度不一致，请核对预设')
+   }catch(e){
+    if(stale())return
+    for(const key of batch){
+     failures[key]=e.message.slice(0,200)
+     active.delete(key)
+     if(e.retry||e.name==='TimeoutError'||e.name==='TypeError')again.add(key)
+    }
+    db.put('vectorFailures',failures)
+    continue
+   }
+   if(stale()){db.put('indexStatus','内容已变更，待补齐向量');return}
+   db.tx(()=>{
+    batch.forEach((k,i)=>{
+     const a=V[2*i],b=V[2*i+1]
+     if(!a||!b||a.length!==b.length||dim&&a.length!==dim){
+      failures[k]='缺少标签或正文向量，或返回维度不匹配'
+      active.delete(k)
+      return
+     }
+     dim=a.length
+     insert.run(k,new Float32Array([...a,...b]))
+     delete failures[k];present.add(k);active.delete(k)
+    })
+    db.put('vectorFailures',failures)
+   })
   }
-  db.put('indexStatus','向量已就绪')
- }catch(e){
-  db.put('indexStatus','向量未完成 · '+e.message+(attempt<2?'，稍后自动重试':'，下次进入聊天时补齐'))
-  if(attempt<2&&!queued.has(path)){
-   const timer=setTimeout(()=>{if(existsSync(path))void build(path,c,attempt+1)},[6000,30000][attempt])
+  const n=Object.keys(failures).length
+  db.put('indexStatus',n?'向量化失败 '+n+' 条 · 可在记忆库重试':present.size===entries.size?'向量已就绪':'向量待补齐')
+  if(again.size&&attempt<2&&!queued.has(path)){
+   clearTimeout(retries.get(path))
+   const timer=setTimeout(()=>{
+    retries.delete(path)
+    if(existsSync(path)&&!locks.has(path))void build(path,c,again,attempt+1)
+   },[6000,30000][attempt])
    timer.unref();retries.set(path,timer)
   }
- }
+ }catch(e){db.put('indexStatus','向量未完成 · '+e.message)}
  finally{
-  db.close();locks.delete(path)
+  runningKeys.delete(path);db.close();locks.delete(path)
   if(queued.has(path)){const next=queued.get(path);queued.delete(path);void build(path,next)}
  }
 }
@@ -663,7 +724,8 @@ function health(db,state,cfg,rules,hidden,em){
  const notes=[]
  const add=(title,detail,level='提醒',view='library')=>notes.push({title,detail,level,view})
  const rows=state.rows,events=rows.filter(r=>!r.parent),ids=new Set(events.map(r=>r.id))
- const seen=new Map(),covered=new Set(events.flatMap(x=>x.floors))
+ const seen=new Map(),covered=new Set()
+ for(const [lo,hi] of state.covered)for(let i=lo;i<=hi;i++)covered.add(i)
  let orphan=0,dup=0,refs=0,incomplete=0,bad=0
  for(const r of rows){
   if(r.parent&&!ids.has(r.parent))orphan++
@@ -773,7 +835,7 @@ export async function rpc(root,b,admin){
   const jobRules=runnable&&b.ruleId&&tasks.includes(b.kind)?{...groups,localBindings:{...groups.localBindings,[b.kind]:b.ruleId}}:groups
   const rows=action==='health'?[]:resolveRules(jobRules),policies=sourcePolicies(jobRules)
   const queryOpts=queryOptions(groups)
-  if(action==='rules')return {...groups,rulesVersion,supportsSummary:true}
+  if(action==='rules')return {supportsOpening:true,...groups,rulesVersion,supportsSummary:true}
   if(action==='saveRules'){
    if(b.rulesVersion!==rulesVersion)throw Error('规则在别处修改过，请重新打开')
    const global=validateRules(b.global),local=validateRules(b.local)
@@ -829,8 +891,12 @@ export async function rpc(root,b,admin){
   }
   if(action==='config')return {ver,admin,capabilities:['sites','nativeHide','batch','preview','health','scopes'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
-   validateSchedule(b)
-   g.put('config',currentConfig({...raw,period:b.period,delay:b.delay}))
+   const {kind}=b
+   if(kind&&!tasks.includes(kind))throw Error('无效任务')
+   const next={...raw}
+   for(const field of ['period','delay'])next[field]=kind?{...raw[field],[kind]:b[field]?.[kind]}:b[field]
+   validateSchedule(next)
+   g.put('config',currentConfig(next))
    return {ok:true}
   }
   if(action==='save'){
@@ -853,6 +919,28 @@ export async function rpc(root,b,admin){
       if(idx>=0)list[idx]=item
       else list.unshift(item)
      }
+    }else if(b.module){
+     const [section,level,k]=String(b.module).split(':')
+     if(section!==b.section)throw Error('设置分组不匹配')
+     if(section==='more'&&['dict','options','locks'].includes(level)){
+      next[level]=b.config[level]
+      delete b.prefs
+     }else if(section==='bind'&&['global','card','chat'].includes(level)&&[...tasks,'embedding'].includes(k)){
+      const i=['card','chat'].indexOf(level)
+      const dest=i<0?next:structuredClone(scopes[i])
+      const src=i<0?b.config:b.prefs?.[i]
+      if(!src||i>=0&&(!b.chat||!b.scope))throw Error('请选择有效范围')
+      for(const field of i<0?['assign','extra','overrides']:['assign','period','delay','plans']){
+       dest[field]??={}
+       if(Object.hasOwn(src[field]||{},k))dest[field][k]=src[field][k]
+       else delete dest[field][k]
+      }
+      delete b.prefs
+      if(i>=0){
+       for(const name of Object.keys(dest.assign))if(dest.assign[name]===null)dest.assign[name]='off'
+       b.prefs={[i]:dest}
+      }
+     }else throw Error('未知设置分组')
     }else if(b.section==='bind')Object.assign(next,{assign:b.config.assign,extra:b.config.extra,overrides:b.config.overrides})
     else if(b.section==='more')Object.assign(next,{options:b.config.options,locks:b.config.locks,dict:b.config.dict})
     else throw Error('设置分组不存在')
@@ -869,7 +957,7 @@ export async function rpc(root,b,admin){
    }
    const updates=new Map()
    if(b.prefs&&b.scope&&b.chat){
-    for(const [i,id] of [b.scope,b.chat].entries())updates.set('prefs'+i+':'+hash(id),validatePrefs(b.prefs[i],next,readPlans(g)))
+    for(const [i,id] of [b.scope,b.chat].entries())if(!b.module||b.prefs[i])updates.set('prefs'+i+':'+hash(id),validatePrefs(b.prefs[i],next,readPlans(g)))
    }
    for(const row of g.prepare("SELECT k,v FROM kv WHERE k LIKE 'prefs_:%'").iterate()){
     if(updates.has(row.k))continue
@@ -948,7 +1036,7 @@ export async function rpc(root,b,admin){
    if(admin&&action!=='previewProgress')void build(path,profile(cfg,'embedding',root))
    return r
   }
-  if(action==='sync'&&b.resumeIndex&&admin&&state.rows.length&&!locks.has(path)&&!retries.has(path))void build(path,profile(cfg,'embedding',root))
+  if(action==='sync'&&b.resumeIndex&&admin&&state.rows.length)void build(path,profile(cfg,'embedding',root))
   const summary={first:state.first,until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
   if(action==='sync'||action==='status')return {...summary,nativeHide:true,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
   if(action==='applyRedo'||action==='undoRedo'||action==='discardRedo'){
@@ -956,7 +1044,11 @@ export async function rpc(root,b,admin){
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))
    return result
   }
-  if(action==='data')return {...state,...summary,undoRedo:redoInfo(db,state,revision),localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
+  if(action==='vectorStatus'||action==='data'){
+   const vectors=vectorInfo(db,path,admin?profile(cfg,'embedding',root):null,state.rows)
+   if(action==='vectorStatus')return vectors
+   return {...state,...summary,vectors,undoRedo:redoInfo(db,state,revision),localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
+  }
   if(action==='edit'){
    const original=state.rows.find(x=>x.id===b.id)
    if(!original||hash(original)!==hash(b.previous))throw Error('该条记忆已改变，请重新打开')
@@ -1054,10 +1146,10 @@ export async function rpc(root,b,admin){
    let input=b.messages||[],included
    if(!state.first){
     if(b.rulesVersion!==rulesVersion)throw Error('规则已更改，请刷新后重试')
-    const sources=db.get('sources',''),expected=[]
+    const sources=db.get('sources',''),expected=[],hiddenUsers=new Set(b.hiddenUsers||[])
     for(let i=k==='table'?Math.max(0,start-5):start;i<=end;i++){
      const source=types[sources[i]]
-     if(policies[k][source])expected.push(i)
+     if(policies[k][source]&&!(source==='user'&&hiddenUsers.has(i)))expected.push(i)
     }
     if(input.length!==expected.length||input.some((m,i)=>m.floor!==expected[i]||m.speaker!==(sources[m.floor]==='u'?'user':'ai')||typeof m.text!=='string'||!m.text.trim()))throw Error('楼层或来源已变化，请刷新面板')
     included=expected.filter(i=>i>=start)
@@ -1081,7 +1173,7 @@ export async function rpc(root,b,admin){
    const id=b.planId||cfg.plans[k]
    if(id)plans.active[k]=id
    const plan=getPlan(plans,k)
-   const {sequence,prompt,after}=await promptFor(k,cfg,state,start,end,input,rows,plan)
+   const {sequence,prompt,after}=await promptFor(k,cfg,state,start,end,input,rows,plan,jobRules.localBindings.rawOpening??jobRules.bindings.rawOpening??true)
    if(revision!==db.get('revision',0)||list(db).until[k]!==state.until[k]||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
    if(action==='preview'){
     const body=c.kind==='st'?{messages:sequence,max_tokens:c.max||4096,stream:c.stream!==false,...sampling(c)}:request(c,sequence).body
@@ -1100,7 +1192,13 @@ export async function rpc(root,b,admin){
   if(action==='build'){
    if(em?.kind!=='embed')throw Error('请先绑定向量模型')
    if(locks.has(path))throw Error('正在构建向量，请稍候')
-   void build(path,em);return {ok:true}
+   let mode='all'
+   if(b.retryId!=null||b.failedOnly){
+    const failed=db.get('vectorFailures',{})
+    mode=new Set(state.rows.filter(r=>b.retryId==null||r.id===b.retryId).map(r=>vk(em,r)).filter(k=>failed[k]))
+    if(!mode.size)throw Error('该切片已更新或没有失败的向量，请刷新')
+   }
+   void build(path,em,mode);return {ok:true}
   }
   const saved=db.get('record')
   if(action==='record')return saved?.result||null

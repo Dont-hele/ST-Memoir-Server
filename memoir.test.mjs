@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.11')
+ assert.equal(r.ver,'0.1.0-alpha.12')
 })
 
 import {createServer} from 'node:http'
@@ -575,7 +575,7 @@ test('native #0 to #666: no compressed numbering, source switches preserve holes
  assert.doesNotMatch(prompt,/正文1|正文2|正文3/)
  await call('repair',{id,text:memory(thing('0','相关剧情'),thing('99','另一件事').replace('<Floor>99</Floor>',''))})
  const data=await call('data')
- assert.deepEqual(data.covered,[[0,0],[5,5]])
+ assert.deepEqual(data.covered,[[0,5]])
  assert.deepEqual(data.rows.map(r=>r.floors),[[0,5],[0,5]])
  assert.equal(data.until.small,5)
  const table=await call('start',{...args,kind:'table',messages:rawInputs([0,1,3,5],[1])})
@@ -592,7 +592,7 @@ test('user-only presets, independent overrides, test preview and query operate o
  const call=makeState(t),scope='角色/'
  await setup(call)
  const preset={id:'p_user',name:'用户正文',userOnly:true,rules:[rule('extract','<u>(.*?)</u>',{sources:['user']})]}
- const flags={small:'p1','user:small':'p_user','omit:query':true,'system:table':true}
+ const flags={rawOpening:false,small:'p1','user:small':'p_user','omit:query':true,'system:table':true}
  const settings={...await call('rules',{scope}),scope,presets:[...presets,preset],bindings:flags,localBindings:{'omit:query':false,'user:query':'p_user'}}
  await call('saveRules',settings)
  const s=await call('sync',{...native('au'),scope})
@@ -627,7 +627,7 @@ test('migrate compressed floors once and preserve source gaps, branch and edit b
  await run('small',text)
  const raw={...native('aaaaa',['0','1','hidden','2','end']),legacyFloors:[1,3,4],alias:'A'}
  const s=await call('sync',raw)
- assert.deepEqual(s.covered,[[1,1],[3,3]])
+ assert.deepEqual(s.covered,[[1,3]])
  assert.equal(s.until.small,3)
  assert.deepEqual((await call('data')).rows[0].floors,[1,3])
  const second=await call('sync',{...raw,legacyFloors:[0,1,2,3,4]})
@@ -859,7 +859,7 @@ test('batch ownership ignores model floor claims for events, details and replay'
  const review=await call('log',{id:b.id})
  assert.deepEqual(review.review.after[0].floors,[0,2])
  assert.equal(review.review.after[0].id,first.rows[0].id)
- assert.deepEqual((await call('data')).covered,[[0,0],[2,2]])
+ assert.deepEqual((await call('data')).covered,[[0,2]])
 })
 test('nearby events in one batch are not assumed to refer to the same scene',()=>{
  const rows=['甲','乙'].map((x,i)=>({id:'E'+i,tags:[['地点','城堡']],content:'城堡晚宴'+x,floors:[1,2],batchSource:true}))
@@ -926,4 +926,154 @@ test('table macros include table and locked paths, legacy test messages still wo
  assert.match(preview.prompt,/剧情追踪/)
  assert.match(preview.prompt,/正文2/)
  assert.doesNotMatch(preview.prompt,/\{\{/)
+})
+
+test('raw opening respects source policy, scope and exact whitespace in both tasks',async t=>{
+ const call=makeState(t),scope='card/'
+ await setup(call)
+ const original='  未加标签的开场白\n '
+ const bindings={small:'p1',table:'p1'}
+ const configure=async localBindings=>call('saveRules',{...await call('rules',{scope}),scope,presets,bindings,localBindings})
+ const messages=[{floor:0,speaker:'ai',text:original},{floor:2,speaker:'ai',text:example}]
+ const args=async()=>({scope,kind:'small',start:0,end:2,messages,hiddenUsers:[1],rulesVersion:(await call('syncNative',{...native('aua'),scope})).rulesVersion})
+ await configure({})
+ const b=await args()
+ for(const kind of ['small','table']){
+  const {prompt}=await call('preview',{...b,kind})
+  assert.ok(prompt.includes(JSON.stringify(original)))
+  assert.match(prompt,/前后/)
+  assert.doesNotMatch(prompt,/题外话|尾注/)
+ }
+ await assert.rejects(call('preview',{...b,messages:[messages[0],{...messages[1],text:'也没有标签'}]}),/第 2 楼/)
+ await configure({rawOpening:false})
+ await assert.rejects(call('preview',await args()),/第 0 楼/)
+ bindings.rawOpening=false
+ await configure({rawOpening:true})
+ const run=await call('start',await args())
+ assert.ok(run.prompt.includes(JSON.stringify(original)))
+ await call('repair',{id:run.id,text})
+ const state=await call('data')
+ assert.deepEqual(state.covered,[[0,2]])
+ assert.deepEqual(state.rows[0].floors,[0,2])
+ assert.equal((await call('health',{scope,owned:[0,1,2]})).covered,3)
+ await assert.rejects(configure({rawOpening:'false'}),/开关/)
+})
+test('site migration separates mixed use once and keeps encrypted credentials, favorites and scoped IDs',async t=>{
+ const {DatabaseSync}=await import('node:sqlite')
+ const root=mkdtempSync(join(tmpdir(),'memoir-'))
+ t.after(()=>rmSync(root,{recursive:true,force:true}))
+ const call=(action,data={})=>rpc(root,{action,scope:'card',chat:'a',...data},true)
+ const site={id:'s',name:'旧站点',kind:'openai',url:'https://example.org/v1',key:'old-secret',headers:'{"X-Test":"secret-header"}',favorites:['model']}
+ await call('save',{section:'sites',item:site})
+ const db=new DatabaseSync(join(root,'global.sqlite'))
+ const cfg=JSON.parse(db.prepare("SELECT v FROM kv WHERE k='config'").get().v)
+ delete cfg.sites[0].purpose
+ cfg.profiles=['openai','embed'].map(kind=>({id:kind,kind,model:'model',name:kind,siteId:'s'}))
+ cfg.assign={small:'openai',embedding:'embed'}
+ db.prepare("UPDATE kv SET v=? WHERE k='config'").run(JSON.stringify(cfg))
+ db.close()
+ await call('savePrefs',{level:'card',prefs:{assign:cfg.assign}})
+ const before=await call('config')
+ assert.doesNotMatch(JSON.stringify(before),/old-secret|secret-header|headerBox/)
+ assert.deepEqual(before.config.sites.map(s=>s.purpose),['llm','embedding'])
+ const [gen,vec]=before.config.profiles
+ assert.notEqual(gen.siteId,vec.siteId)
+ assert.ok(before.config.sites.every(s=>s.hasKey&&s.hasHeaders&&s.favorites.includes('model')))
+ await call('save',{section:'profiles',item:vec})
+ const after=await call('config')
+ assert.deepEqual(after.config.sites,before.config.sites)
+ assert.deepEqual(after.scopes[0].assign,cfg.assign)
+ for(const item of [{...gen,siteId:vec.siteId},{...vec,siteId:gen.siteId}])await assert.rejects(call('save',{section:'profiles',item}),/用途/)
+ await assert.rejects(call('save',{section:'sites',item:{...after.config.sites[1],kind:'gemini'}}),/向量站点/)
+})
+test('module saves isolate other levels, disabled bindings and invalid drafts',async t=>{
+ const call=makeState(t),scope='card/'
+ await setup(call)
+ await call('savePrefs',{scope,level:'chat',prefs:{assign:{small:'off'}}})
+ const {config}=await call('config')
+ const draft={section:'bind',scope,config:{...config,assign:{table:'bad'},extra:{small:'test',table:'ignore'}},prefs:[{period:{table:-1}},{period:{small:-1,table:15}}]}
+ await call('save',{...draft,module:'bind:chat:table'})
+ await call('save',{...draft,module:'bind:global:small',config:{...draft.config,assign:{small:'1',table:'bad'}}})
+ await call('save',{section:'more',module:'more:dict',config:{dict:'local',locks:null}})
+ await call('saveSchedule',{kind:'table',period:{table:11},delay:{table:1}})
+ const result=await call('config',{scope})
+ assert.equal(result.scopes[1].period.table,15)
+ assert.equal(result.scopes[1].assign.small,null)
+ assert.equal(result.config.period.small,20)
+ assert.equal(result.config.period.table,11)
+ assert.equal(result.config.assign.table,'1')
+ assert.deepEqual(result.config.extra,{small:'test'})
+ assert.equal(result.config.dict,'local')
+})
+test('vector failures survive reload, single and bulk retries send only failed keys and edits replace one pair',async t=>{
+ const call=makeState(t),run=await setup(call),requests=[]
+ let fail=true
+ const server=createServer(async(req,res)=>{
+  let buf=''
+  for await(const part of req)buf+=part
+  const {input}=JSON.parse(buf)
+  requests.push(input)
+  if(fail&&!input[1].includes('莲花')){res.writeHead(400);res.end();return}
+  res.end(JSON.stringify({data:input.map((_,index)=>({index,embedding:[1,2]}))}))
+ })
+ server.listen(0,'127.0.0.1')
+ await new Promise(resolve=>server.once('listening',resolve))
+ t.after(()=>{server.closeAllConnections();server.close()})
+ const {config}=await call('config')
+ config.profiles.push({id:'v',kind:'embed',url:'http://127.0.0.1:'+server.address().port+'/v1',model:'e',docPrefix:'文档 ',batch:1})
+ config.assign.embedding='v'
+ await call('save',{config})
+ const idle=()=>until(async()=>!(await call('vectorStatus')).busy)
+ await run('small',text)
+ await idle()
+ const {rows,vectors,revision}=await call('data')
+ const [event,detail,last]=rows
+ const states=async()=>Object.values((await call('vectorStatus')).status).map(x=>x.state)
+ assert.deepEqual(await states(),['failed','ready','failed'])
+ assert.match(vectors.status[event.id].error,/400/)
+ assert.deepEqual(requests[0],['文档 人物 小林 主要\n物品 木盒','文档 '+event.content])
+ await assert.rejects(call('build',{retryId:detail.id}),/没有失败/)
+ fail=false
+ await call('build',{retryId:last.id,revision})
+ await idle()
+ assert.deepEqual(await states(),['failed','ready','ready'])
+ assert.equal(requests[3][1],'文档 '+last.content)
+ await call('build',{failedOnly:true})
+ await idle()
+ assert.deepEqual(await states(),['ready','ready','ready'])
+ assert.equal(requests[4][1],'文档 '+event.content)
+ await call('edit',{id:detail.id,previous:detail,revision,tags:[['物品','红花']],content:'盒盖已更正。'})
+ await idle()
+ assert.deepEqual(requests[5],['文档 物品 红花','文档 盒盖已更正。'])
+ assert.equal(requests.length,6)
+ assert.deepEqual(await states(),['ready','ready','ready'])
+ await assert.rejects(call('build',{failedOnly:true}),/没有失败/)
+})
+
+test('a partial out-of-order embedding response commits intact pairs only',async t=>{
+ const call=makeState(t),run=await setup(call),requests=[]
+ const server=createServer(async(req,res)=>{
+  let body=''
+  for await(const chunk of req)body+=chunk
+  const {input}=JSON.parse(body)
+  requests.push(input)
+  const data=input.map((_,index)=>({index,embedding:[1,index]})).reverse()
+  res.end(JSON.stringify({data:data.filter(x=>x.index!==3)}))
+ })
+ server.listen(0,'127.0.0.1')
+ await new Promise(resolve=>server.once('listening',resolve))
+ t.after(()=>{server.closeAllConnections();server.close()})
+ const {config}=await call('config')
+ config.profiles.push({id:'v',kind:'embed',url:'http://127.0.0.1:'+server.address().port+'/v1',model:'vectors'})
+ config.assign.embedding='v'
+ await call('save',{config})
+ await run('small',text)
+ const idle=()=>until(async()=>!(await call('vectorStatus')).busy)
+ await idle()
+ assert.deepEqual(Object.values((await call('vectorStatus')).status).map(x=>x.state),['ready','failed','ready'])
+ await call('build',{failedOnly:true})
+ await idle()
+ assert.deepEqual(requests.map(x=>x.length),[6,2])
+ assert.deepEqual(requests[1],requests[0].slice(2,4))
+ assert.equal((await call('status')).index,'向量已就绪')
 })

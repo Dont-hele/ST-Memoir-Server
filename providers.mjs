@@ -85,13 +85,24 @@ export async function generate(c,prompt,progress){
   }
  }
 }
-export async function embed(c,inputs){
+export async function embed(c,inputs,allowPartial=false){
  const body={model:c.model,input:inputs}
  if(c.dimensions)body.dimensions=c.dimensions
  const res=await post(c,{headers:{'content-type':'application/json',...c.headers,...(c.key?{Authorization:'Bearer '+c.key}:{})},path:'/embeddings',body})
  const {data}=await res.json()
- const list=data?.sort((a,b)=>a.index-b.index).map(x=>x.embedding)
- if(list?.length!==inputs.length||list.some(v=>!Array.isArray(v)||!v.length||v.length!==list[0].length||!v.every(Number.isFinite)))throw Error('向量数量或维度不匹配')
+ // Only explicit indices can safely associate a partial response with inputs.
+ const mismatch=()=>Error('向量数量或维度不匹配')
+ if(!Array.isArray(data)||data.length>inputs.length)throw mismatch()
+ const positional=data.length===inputs.length&&data.every(x=>x?.index==null)
+ const list=Array(inputs.length).fill(null),seen=new Set()
+ for(const [pos,x] of data.entries()){
+  const i=positional?pos:x?.index
+  if(!Number.isInteger(i)||i<0||i>=inputs.length||seen.has(i))throw mismatch()
+  seen.add(i)
+  const v=x?.embedding
+  if(Array.isArray(v)&&v.length&&v.every(n=>Number.isFinite(n)&&Number.isFinite(Math.fround(n))))list[i]=v
+ }
+ if(!allowPartial&&list.some(v=>!v||v.length!==list[0]?.length))throw mismatch()
  return list
 }
 
