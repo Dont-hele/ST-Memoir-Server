@@ -123,7 +123,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.2')
+ assert.equal(r.ver,'0.1.0-alpha.3')
 })
 
 import {createServer} from 'node:http'
@@ -276,4 +276,45 @@ test('empty processed output rejected; manual repair never re-runs output rule',
  assert.equal((await call('status')).until.small,0)
  await call('repair',{id,text})
  assert.equal((await call('status')).until.small,2)
+})
+const presets=[{id:'p1',name:'只留正文',rules:[remove,keep]},{id:'p2',name:'正文和状态',rules:[keep]}]
+test('named presets independently clean table and summary prompts and keep source and legacy rules',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const scope='c:A/',initial=await call('rules',{scope})
+ const global=[rule('replace','前',{replacement:'全局'})]
+ await call('saveRules',{scope,...initial,global,presets,bindings:{table:'p2',small:'p1',large:'off'}})
+ const messages=[{floor:1,name:'甲',speaker:'ai',text:example},{floor:2,name:'乙',speaker:'user',text:'用户原文'}]
+ const table=await call('start',{scope,kind:'table',end:2,messages})
+ assert.match(table.prompt,/前<status>晴<\/status>后/)
+ assert.doesNotMatch(table.prompt,/题外话|尾注/)
+ const small=await call('start',{scope,kind:'small',end:2,messages})
+ assert.match(small.prompt,/前后/)
+ assert.doesNotMatch(small.prompt,/题外话|status|尾注/)
+ assert.match(small.prompt,/用户原文/)
+ assert.equal(messages[0].text,example)
+ assert.match((await call('cleanQuery',{scope,messages})).messages[0].text,/全局/)
+ const draft=await call('rules',{scope})
+ for(const [stage,expected] of [['table','前<status>晴</status>后'],['small','前后'],['large',example]]){
+  assert.equal((await call('testRules',{...draft,stage,speaker:'ai',text:example})).text,expected)
+ }
+})
+test('card bindings override global, survive rename and protect against dangling references',async t=>{
+ const call=makeState(t),scope='c:A/',other='g:B/'
+ const read=scope=>call('rules',{scope})
+ await call('saveRules',{...await read(scope),scope,presets,bindings:{query:'p1'},localBindings:{query:'p2'}})
+ const messages=[{text:example,speaker:'ai'}],query=async scope=>(await call('cleanQuery',{scope,messages})).messages[0].text
+ assert.equal(await query(scope),'前<status>晴</status>后')
+ assert.equal(await query(other),'前后')
+ const draft=await read(other)
+ await assert.rejects(call('saveRules',{...draft,scope:other,presets:presets.slice(0,1)}),/其他角色卡/)
+ await assert.rejects(call('saveRules',{...draft,scope:other,bindings:{small:'p9'}}),/重新选择/)
+ await assert.rejects(call('saveRules',{...draft,scope:other,presets:[presets[0],{...presets[1],name:presets[0].name}]}),/不重复/)
+ draft.presets[1].name='改名'
+ await call('saveRules',{...draft,scope:other,localBindings:{query:'off'}})
+ assert.equal((await read(scope)).presets[1].name,'改名')
+ assert.equal(await query(scope),'前<status>晴</status>后')
+ assert.equal(await query(other),example)
+ await call('saveRules',{...await read(scope),scope,presets:presets.slice(0,1),localBindings:{}})
+ assert.equal(await query(scope),'前后')
 })

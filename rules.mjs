@@ -14,8 +14,8 @@ export function validateRules(rows){
   for(const [key,valid] of [['stages',stages],['sources',sources]]){
    if(!Array.isArray(r[key])||r[key].length>valid.length||r[key].some(k=>!valid.includes(k)))fail('适用范围无效')
   }
-  if(!r.stages.length)fail('请勾选任务')
-  if(!r.sources.length&&r.stages.some(k=>['table','small','query'].includes(k)))fail('请勾选消息来源')
+  if(!r.stages.length)fail('请选择任务')
+  if(!r.sources.length&&r.stages.some(k=>['table','small','query'].includes(k)))fail('请选择消息来源')
   const {name,mode,pattern,flags,replacement,enabled}=r
   return {name,mode,pattern,flags,replacement,enabled,whole:r.whole===true,fallback:r.fallback===true,stages:[...new Set(r.stages)],sources:[...new Set(r.sources)]}
  })
@@ -114,4 +114,47 @@ export async function cleanOutput(job,raw){
  const [{text}]=await transform(rows,'output',[{text:raw}])
  if(!text.trim())throw Error('模型返回经正则清洗后为空，未写入')
  return text
+}
+
+// A named preset is a complete pipeline for the selected task. The legacy
+// pipeline keeps its per-rule stages and global/card composition unchanged.
+export function presetConfig(value={}){
+ const {presets=[],bindings={},localBindings={}}=value
+ if(!Array.isArray(presets)||presets.length>50)throw Error('最多保存 50 套预设')
+ const ids=new Set(),names=new Set()
+ const validated=presets.map(p=>{
+  if(typeof p?.id!=='string'||!/^p[0-9a-z_-]{1,60}$/i.test(p?.id)||ids.has(p.id))throw Error('预设编号无效或重复')
+  const name=typeof p.name==='string'?p.name.trim():''
+  if(!name||name.length>50||names.has(name))throw Error('请使用不重复的预设名，最长 50 字')
+  ids.add(p.id);names.add(name)
+  if(!Array.isArray(p.rules)||p.rules.some(r=>!r.sources?.length))throw Error('预设规则需要指定消息来源')
+  return {id:p.id,name,rules:validateRules(p.rules.map(r=>({...r,stages})))}
+ })
+ function picks(obj){
+  const result={}
+  for(const stage of stages){
+   const id=obj[stage]
+   if(!id)continue
+   if(!['off','legacy'].includes(id)&&!ids.has(id))throw Error('请重新选择已删除的预设')
+   result[stage]=id
+  }
+  return result
+ }
+ return {presets:validated,bindings:picks(bindings),localBindings:picks(localBindings)}
+}
+export function resolveRules({global,local,presets=[],bindings={},localBindings={}}){
+ const legacy=[...global,...local]
+ const result=[]
+ for(const stage of stages){
+  const id=localBindings[stage]||bindings[stage]||'legacy'
+  if(id==='off')continue
+  if(id==='legacy'){
+   for(const r of legacy)if(r.stages.includes(stage))result.push({...r,stages:[stage]})
+  }else{
+   const p=presets.find(x=>x.id===id)
+   if(!p)throw Error('绑定的正则预设已不存在')
+   for(const r of p.rules)result.push({...r,stages:[stage]})
+  }
+ }
+ return result
 }

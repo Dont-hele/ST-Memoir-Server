@@ -1,4 +1,4 @@
-import {validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
+import {presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
@@ -6,7 +6,7 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,floors,lines,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.2'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.3'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -242,19 +242,34 @@ export async function rpc(root,b,admin){
   const cfg=globalConfig(g),action=b.action
   const scope=typeof b.scope==='string'?b.scope:''
   const scopedKey='rules:'+hash(scope)
-  const readRules=()=>({global:g.get('rules',[]),local:scope?g.get(scopedKey,[]):[]})
+  const readRules=()=>({
+   global:g.get('rules',[]),local:scope?g.get(scopedKey,[]):[],
+   presets:g.get('presets',[]),bindings:g.get('bindings',{}),
+   localBindings:scope?g.get('bindings:'+hash(scope),{}):{},
+  })
   const groups=readRules(),rulesVersion=hash(groups)
-  const rows=[...groups.global,...groups.local]
+  const rows=resolveRules(groups)
   if(action==='rules')return {...groups,rulesVersion}
   if(action==='saveRules'){
    if(b.rulesVersion!==rulesVersion)throw Error('规则在别处修改过，请重新打开')
    const global=validateRules(b.global),local=validateRules(b.local)
-   if(!scope&&local.length)throw Error('请先选择角色卡或群聊')
-   g.tx(()=>{g.put('rules',global);if(scope)g.put(scopedKey,local)})
-   return {rulesVersion:hash({global,local})}
+   const opts=presetConfig({...groups,...b})
+   if(!scope&&(local.length||Object.keys(opts.localBindings).length))throw Error('请先选择角色卡或群聊')
+   const removed=groups.presets.filter(p=>!opts.presets.some(x=>x.id===p.id))
+   if(removed.length){
+    for(const row of g.prepare("SELECT k,v FROM kv WHERE k LIKE 'bindings:%'").iterate()){
+     if(row.k==='bindings:'+hash(scope))continue
+     if(removed.some(p=>Object.values(JSON.parse(row.v)).includes(p.id)))throw Error('其他角色卡或群聊仍在使用该预设，请先解除分配')
+    }
+   }
+   g.tx(()=>{
+    g.put('rules',global);g.put('presets',opts.presets);g.put('bindings',opts.bindings)
+    if(scope){g.put(scopedKey,local);g.put('bindings:'+hash(scope),opts.localBindings)}
+   })
+   return {rulesVersion:hash(readRules())}
   }
   if(action==='testRules'){
-   const draft=[...validateRules(b.global),...validateRules(b.local)]
+   const draft=resolveRules({global:validateRules(b.global),local:validateRules(b.local),...presetConfig(b)})
    if(!['user','ai'].includes(b.speaker)||typeof b.text!=='string'||b.text.length>200000)throw Error('请检查测试来源或缩短样本')
    const speaker=['large','output'].includes(b.stage)?undefined:b.speaker
    return (await transform(draft,b.stage,[{speaker,text:b.text}]))[0]
