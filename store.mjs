@@ -6,7 +6,7 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,floors,lines,yaml} from './protocol.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {generate,embed} from './providers.mjs'
-const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.4'
+const live=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.5'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -58,19 +58,25 @@ function validateSchedule(cfg){
 }
 // Grid boundaries stay anchored to floor 1 even after a partial manual run.
 // Delays shift the trigger only. Large summaries also need committed events.
-function schedule(cfg,until,len){
+function largeLimit(until,covered){
+ const next=until.large+1
+ return covered.find(([lo,hi])=>lo<=next&&hi>=next)?.[1]??until.large
+}
+function schedule(cfg,until,len,covered){
+ const limit=largeLimit(until,covered)
  const plan={}
  for(const k of tasks){
   const period=cfg.period[k],delay=cfg.delay[k]
   const start=until[k]+1,end=Math.ceil(start/period)*period
   const trigger=end+delay
-  const coverage=k==='large'?until.small:len
+  const coverage=k==='large'?limit:len
   const manualEnd=Math.min(end,coverage)
-  const reachable=k==='large'?plan.small.projected:len
+  const blocked=k==='large'&&limit<until.small
+  const reachable=k==='large'?(blocked?limit:plan.small.projected):len
   const last=Math.floor(Math.min(len-delay,reachable)/period)*period
   const count=cfg.assign[k]?Math.max(0,Math.floor((last-end)/period)+1):0
   const projected=count?last:until[k]
-  plan[k]={start,end,trigger,manualEnd,count,projected,ready:count>0&&coverage>=end}
+  plan[k]={start,end,trigger,manualEnd,count,projected,blocked:blocked&&end>limit,ready:count>0&&coverage>=end}
  }
  return plan
 }
@@ -82,20 +88,89 @@ function profile(cfg,kind,root){
  return {...fields,...Object.fromEntries(Object.entries(o).filter(([k])=>['max','stream','temperature','timeout','retries','model'].includes(k))),key:open(root,box)}
 }
 function list(db){
- const state={rows:[],table:empty(),until:{small:0,table:0,large:0},dictionary:[]}
+ const state={rows:[],covered:[],table:empty(),until:{small:0,table:0,large:0},dictionary:[]}
  const stories=new Map()
  for(const row of db.prepare('SELECT * FROM batches ORDER BY id').iterate()){
   const data=JSON.parse(row.payload),kind=row.kind
   if(kind==='table'||kind==='manual')state.table=data
-  else if(kind==='small')state.rows.push(...data)
+  else if(kind==='small'){
+   state.rows.push(...data)
+   const prev=state.covered.at(-1)
+   if(prev&&prev[1]+1===row.lo)prev[1]=row.hi
+   else state.covered.push([row.lo,row.hi])
+  }
   else if(kind==='large'){
    for(const s of data.items)stories.set(s.id,s)
    state.dictionary.push(...data.dictionary)
   }
-  if(kind in state.until)state.until[kind]=Math.max(state.until[kind],row.hi)
+  const task=kind.replace(/^skip_/,'')
+  if(tasks.includes(task))state.until[task]=Math.max(state.until[task],row.hi)
  }
  state.rows.push(...stories.values())
  return state
+}
+// A cursor may be ahead of the actual summaries. A skip marker moves the
+// scheduler only and never authorizes hiding unsummarized chat messages.
+function canUndo(db,revision,until){
+ const last=db.get('adjustment',null)
+ return !!last&&last.revision===revision&&tasks.every(k=>last.until[k]===until[k])
+}
+function changeProgress(db,b,state,len,revision){
+ if(b.revision!==revision||b.len!==len||tasks.some(k=>b.until?.[k]!==state.until[k]))throw Error('进度或聊天已变化，请重新打开面板')
+ if(current(db).some(x=>x.status==='running'||(x.status==='browser'&&Date.now()-x.at<1200000)))throw Error('有任务正在执行，请等待结束再修改')
+ function invalidate(){
+  db.put('revision',revision+1)
+  db.put('record',null)
+ }
+ if(b.action==='undoProgress'){
+  if(!canUndo(db,revision,state.until))throw Error('记忆已变化，不能撤销这次调整')
+  const {removed,added}=db.get('progressBackup')
+  db.tx(()=>{
+   if(added)db.prepare('DELETE FROM batches WHERE id=?').run(added)
+   const restore=db.prepare('INSERT INTO batches(id,kind,lo,hi,payload) VALUES(?,?,?,?,?)')
+   for(const row of removed)restore.run(row.id,row.kind,row.lo,row.hi,row.payload)
+   db.put('adjustment',null);db.put('progressBackup',null)
+   invalidate()
+  })
+  return {ok:true}
+ }
+ const k=b.kind,n=b.target
+ if(!tasks.includes(k)||!Number.isSafeInteger(n)||n<0||n>len)throw Error('请填写 0 到当前楼数之间的整数')
+ if(k==='large'&&n>state.until.small)throw Error('大总结进度不能超过小总结')
+ const from=state.until[k]
+ if(n===from)throw Error('进度没有变化')
+ const rows=db.prepare('SELECT id,kind,lo,hi FROM batches ORDER BY id').all()
+ const marker='skip_'+k
+ const belongs=r=>r.kind===k||r.kind===marker
+ const removed=rows.filter(r=>belongs(r)&&r.hi>n)
+ const crossing=removed.find(r=>r.kind===k&&r.lo<=n)
+ const target=crossing?crossing.lo-1:n
+ const first=removed.find(r=>r.kind===k)
+ if(first&&k==='table'){
+  // Later manual snapshots include the invalidated table operations.
+  removed.push(...rows.filter(r=>r.kind==='manual'&&r.id>first.id))
+ }
+ if(k==='small'&&target<from){
+  removed.push(...rows.filter(r=>(r.kind==='large'||r.kind==='skip_large')&&r.hi>target))
+ }
+ const base=rows.reduce((v,r)=>belongs(r)&&r.hi<=target?Math.max(v,r.hi):v,0)
+ const effects={}
+ for(const r of removed)effects[r.kind]=(effects[r.kind]||0)+1
+ const preview={kind:k,from,target,requested:n,effects,skip:target>base?[base+1,target]:null}
+ if(b.action==='previewProgress')return preview
+ if(b.confirmed!==target)throw Error('请先确认实际进度')
+ db.tx(()=>{
+  const read=db.prepare('SELECT * FROM batches WHERE id=?')
+  const saved=removed.map(r=>read.get(r.id))
+  const drop=db.prepare('DELETE FROM batches WHERE id=?')
+  for(const r of removed)drop.run(r.id)
+  let added
+  if(target>base)added=db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(marker,base+1,target,'null').lastInsertRowid
+  db.put('progressBackup',{removed:saved,added})
+  db.put('adjustment',{revision:revision+1,until:list(db).until})
+  invalidate()
+ })
+ return preview
 }
 function reconcile(db,hashes,source){
  const old=db.get('hashes',[])
@@ -134,7 +209,7 @@ async function promptFor(kind,cfg,state,start,end,messages,rows){
  const prior=state.rows.filter(r=>r.id.startsWith('E')&&r.floors[0]<=end)
  let data
  if(kind==='large'){
-  if(end>state.until.small)throw Error('请先完成对应的小总结')
+  if(end>largeLimit(state.until,state.covered))throw Error('请先完成对应的小总结')
   data={events:prior.filter(e=>e.floors.at(-1)>=start),stories:state.rows.filter(r=>r.id.startsWith('T'))}
   const pieces=[...data.events,...data.stories]
   const cleaned=await cleanInputs(rows,kind,pieces.map(r=>({text:r.content})))
@@ -382,8 +457,9 @@ export async function rpc(root,b,admin){
    return job
   }
   const state=list(db),len=db.get('hashes',[]).length
-  const summary={until:state.until,revision,len,counts:['E','D','T'].map(k=>state.rows.filter(r=>r.id.startsWith(k)).length),index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len),rulesVersion,cleanQuery:!!applicable(rows,'query').length}
+  if(['previewProgress','setProgress','undoProgress'].includes(action))return changeProgress(db,b,state,len,revision)
+  const summary={until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:['E','D','T'].map(k=>state.rows.filter(r=>r.id.startsWith(k)).length),index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
+  if(action==='sync'||action==='status')return {...summary,plan:schedule(cfg,state.until,len,state.covered),rulesVersion,cleanQuery:!!applicable(rows,'query').length}
   if(action==='data')return {...state,...summary,localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
   if(action==='edit'){
    const original=state.rows.find(x=>x.id===b.id)
@@ -448,7 +524,7 @@ export async function rpc(root,b,admin){
    if(b.start!=null&&b.start!==start)throw Error('任务进度已变化，请刷新面板')
    function checkStart(){
     if(b.scheduled){
-     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length)[k]
+     const next=schedule(globalConfig(g),state.until,db.get('hashes',[]).length,state.covered)[k]
      if(!next.ready||next.end!==end)throw Error('尚未到触发楼层或周期已变动')
     }
     const busy=current(db).find(x=>x.kind===k&&(x.status==='running'||(x.status==='browser'&&Date.now()-x.at<1200000)))
@@ -501,7 +577,7 @@ export async function rpc(root,b,admin){
     db.put(statKey,r.stats)
     db.put('record',{result,identity,query,qv,history})
    })
-   return trial?result:{yaml:r.yaml,table:result.table,warning,until:state.until}
+   return trial?result:{yaml:r.yaml,table:result.table,warning,until:state.until,covered:state.covered}
   }
   throw Error('未知请求')
  }finally{db?.close();g.close()}
