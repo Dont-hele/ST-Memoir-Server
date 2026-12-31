@@ -17,17 +17,25 @@ export function request(c,prompt){
  const gen=c.kind==='gemini',claude=c.kind==='anthropic',stream=c.stream!==false
  const config={max_tokens:c.max||4096,...sampling(c)}
  const headers={'content-type':'application/json',...c.headers}
+ const sequence=Array.isArray(prompt)?prompt:[{role:'user',content:prompt}]
+ // Native Gemini and Anthropic keep instructions separate from dialogue.
+ const system=gen||claude?sequence.filter(m=>m.role==='system').map(m=>m.content):[]
+ const messages=gen||claude?sequence.filter(m=>m.role!=='system'):sequence
+ if(!messages.length)throw Error('当前原生协议需要至少一条非系统消息')
  let path,body
  if(gen){
   headers['x-goog-api-key']=c.key
   path='/models/'+encodeURIComponent(c.model)+(stream?':streamGenerateContent?alt=sse':':generateContent')
-  body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:config.max_tokens,...sampling(c,true)}}
+  body={contents:messages.map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),generationConfig:{maxOutputTokens:config.max_tokens,...sampling(c,true)}}
+  if(system.length)body.systemInstruction={parts:system.map(text=>({text}))}
  }else{
   if(claude){headers['x-api-key']=c.key;headers['anthropic-version']='2023-06-01';path='/messages'}
   else{if(c.key)headers.Authorization='Bearer '+c.key;path='/chat/completions'}
-  body={model:c.model,messages:[{role:'user',content:prompt}],...config,stream}
+  body={model:c.model,messages,...config,stream}
+  if(system.length)body.system=system.join('\n\n')
  }
  if(!gen)for(const [k,v] of Object.entries({frequency_penalty:c.frequencyPenalty,presence_penalty:c.presencePenalty}))if(Number.isFinite(v))body[k]=v
+ if((gen&&('systemInstruction' in (c.body||{})||'system_instruction' in (c.body||{}))||claude&&'system' in (c.body||{}))&&system.length)throw Error('自定义请求体与方案重复设置了系统消息，请只保留一处')
  return {headers,path,body:{...body,...c.body}}
 }
 async function post(c,{headers,path,body}){

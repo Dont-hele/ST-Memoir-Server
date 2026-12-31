@@ -54,9 +54,9 @@ test('SQLite flow, independent jobs, trace, detail-only hit and offline replay',
  assert.equal(trial.chosen.length,0)
  assert.equal((await call('record')).yaml,r.yaml)
 })
-test('missing coverage and invalid repair never advance summary',async t=>{
+test('incomplete summary and invalid repair never advance summary',async t=>{
  const call=makeState(t),run=await setup(call)
- await assert.rejects(run('small',text.replace('1-2','2')))
+ await assert.rejects(run('small',text.replace('</Memory>','')))
  assert.equal((await call('status')).until.small,0)
  const [{id}]=await call('logs')
  await call('repair',{id,text})
@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.10')
+ assert.equal(r.ver,'0.1.0-alpha.11')
 })
 
 import {createServer} from 'node:http'
@@ -492,7 +492,7 @@ test('redo middle range, no future leakage, review updates references and one un
  const job=await call('start',redoArgs(61,80))
  assert.match(job.prompt,/从前/)
  assert.doesNotMatch(job.prompt,/旧线索|后文|结局|已经出发/)
- await assert.rejects(call('repair',{id:job.id,text:memory(thing('61-78','不完整'))}),/覆盖/)
+ await assert.rejects(call('repair',{id:job.id,text:memory(thing('61-78','不完整')).slice(0,-1)}),/不完整|模块外/)
  await assert.rejects(call('repair',{id:job.id,text:memory(thing('61-80','引用自己',a.id))}),/引用/)
  assert.deepEqual((await call('data')).rows,orig.rows)
  await call('repair',{id:job.id,text:memory(thing('61-69','新线索',past.id),thing('70-80','保留的线索'))})
@@ -573,11 +573,10 @@ test('native #0 to #666: no compressed numbering, source switches preserve holes
  const {id,prompt}=await call('start',{...args,messages:rawInputs([0,5])})
  assert.match(prompt,/正文0/)
  assert.doesNotMatch(prompt,/正文1|正文2|正文3/)
- await assert.rejects(call('repair',{id,text:memory(thing('0','漏掉后文'))}),/覆盖/)
- await call('repair',{id,text:memory(thing('0-5','相关剧情'))})
+ await call('repair',{id,text:memory(thing('0','相关剧情'),thing('99','另一件事').replace('<Floor>99</Floor>',''))})
  const data=await call('data')
  assert.deepEqual(data.covered,[[0,0],[5,5]])
- assert.deepEqual(data.rows[0].floors,[0,5])
+ assert.deepEqual(data.rows.map(r=>r.floors),[[0,5],[0,5]])
  assert.equal(data.until.small,5)
  const table=await call('start',{...args,kind:'table',messages:rawInputs([0,1,3,5],[1])})
  assert.match(table.prompt,/正文3/)
@@ -841,4 +840,90 @@ test('health reports missing model, duplicate event, uncovered hidden floors and
  assert.equal(r.events,2)
  for(const issue of ['疑似重复事件','拾忆隐藏了未覆盖内容','向量化 未就绪','记忆表格为空'])assert.ok(r.notes.some(x=>x.title===issue))
  assert.equal((await call('data')).rows.length,2)
+})
+
+test('batch ownership ignores model floor claims for events, details and replay',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const s=await call('syncNative',native('axa'))
+ const args={kind:'small',start:0,end:2,rulesVersion:s.rulesVersion,messages:rawInputs([0,2])}
+ const a=await call('start',args)
+ assert.doesNotMatch(a.prompt,/Floor/)
+ await call('repair',{id:a.id,text:text.replace('<Floor>1-2</Floor>','')})
+ const first=await call('data')
+ assert.equal(first.rows.length,3)
+ assert.ok(first.rows.every(x=>x.batchSource))
+ for(const r of first.rows)assert.deepEqual(r.floors,[0,2])
+ const b=await call('start',{...args,revision:first.revision,redo:true})
+ await call('repair',{id:b.id,text:text.replace('1-2','900-1200')})
+ const review=await call('log',{id:b.id})
+ assert.deepEqual(review.review.after[0].floors,[0,2])
+ assert.equal(review.review.after[0].id,first.rows[0].id)
+ assert.deepEqual((await call('data')).covered,[[0,0],[2,2]])
+})
+test('nearby events in one batch are not assumed to refer to the same scene',()=>{
+ const rows=['甲','乙'].map((x,i)=>({id:'E'+i,tags:[['地点','城堡']],content:'城堡晚宴'+x,floors:[1,2],batchSource:true}))
+ const vectors={E0:[[1,0],[1,0]],E1:[[1,0],[1,0]]}
+ const result=recall({rows,query:'城堡晚宴',vectors,opts:{min:1}})
+ assert.equal(result.chosen[1].deduction,0)
+})
+test('message plans preserve roles, raw text and custom order in preview and Tavern requests',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const plans=await call('promptPlans')
+ const m=(role,content,enabled=true)=>({role,content,enabled})
+ const plan={id:'p_seq',task:'small',name:'可编辑',priorCount:1,messages:[
+  m('system','第 {{start}}–{{end}} 楼'),m('user','{{prior}}'),m('user','千万不发',false),
+  m('assistant','收到'),m('user','BEGIN{{context}}END'),m('user','{{extra}}')
+ ]}
+ const save=async replacement=>call('savePromptPlans',{...await call('promptPlans'),active:{...plans.active,small:plan.id},custom:[replacement]})
+ await assert.rejects(save({...plan,messages:[m('tool','x')]}),/角色/)
+ await assert.rejects(save({...plan,priorCount:26}),/前文/)
+ await save(plan)
+ const cfg=(await call('config')).config
+ cfg.extra.small='补充说明'
+ await call('save',{config:cfg})
+ const s=await call('syncNative',native('aaaa'))
+ const first=await call('start',{kind:'small',start:0,end:1,rulesVersion:s.rulesVersion,messages:rawInputs([0,1])})
+ await call('repair',{id:first.id,text:memory(thing('0','更早'),thing('1','最近'))})
+ const input=rawInputs([2,3])
+ input[0].text='素材 {{prior}} $& {{end}}'
+ const args={kind:'small',start:2,end:3,rulesVersion:s.rulesVersion,messages:input}
+ const preview=await call('preview',args)
+ assert.deepEqual(preview.body.messages.map(m=>m.role),['system','user','assistant','user','user'])
+ assert.equal(preview.body.messages[0].content,'第 2–3 楼')
+ assert.match(preview.body.messages[1].content,/最近/)
+ assert.doesNotMatch(preview.prompt,/更早|千万不发/)
+ assert.equal(preview.body.messages.at(-1).content,'补充说明')
+ assert.ok(preview.body.messages[3].content.includes(input[0].text))
+ assert.equal(preview.prompt.split('素材').length,2)
+ await save({...plan,messages:[m('user','删掉原文'),m('user','{{messages}}',false)]})
+ await assert.rejects(call('start',args),/待处理原文/)
+ assert.equal((await call('status')).until.small,1)
+ await save({...plan,priorCount:0})
+ assert.doesNotMatch((await call('preview',args)).prompt,/最近/)
+ await save(plan)
+ const next=await call('start',args)
+ assert.deepEqual(next.messages,preview.body.messages)
+ assert.equal(next.prompt,preview.prompt)
+})
+test('structured messages map to provider-specific roles and system fields',()=>{
+ const msgs=[{role:'system',content:'约束'},{role:'user',content:'请求'},{role:'assistant',content:'示例'},{role:'user',content:'材料'}]
+ const body=kind=>request({kind,model:'test'},msgs).body
+ assert.deepEqual(body('openai').messages,msgs)
+ assert.deepEqual(body('anthropic').messages,msgs.slice(1))
+ assert.equal(body('anthropic').system,'约束')
+ assert.deepEqual(body('gemini').contents.map(x=>x.role),['user','model','user'])
+ assert.equal(body('gemini').systemInstruction.parts[0].text,'约束')
+})
+test('table macros include table and locked paths, legacy test messages still work',async t=>{
+ const call=makeState(t)
+ await setup(call)
+ const plans=await call('promptPlans')
+ const table={id:'pt',task:'table',name:'填表模板',messages:[{role:'user',content:'{{table}} {{locked}} {{messages}}'}]}
+ await call('savePromptPlans',{...plans,active:{...plans.active,table:'pt'},custom:[table]})
+ const preview=await call('preview',{kind:'table',end:2,messages:rawInputs([1,2])})
+ assert.match(preview.prompt,/剧情追踪/)
+ assert.match(preview.prompt,/正文2/)
+ assert.doesNotMatch(preview.prompt,/\{\{/)
 })

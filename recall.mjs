@@ -199,10 +199,12 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
   for(const c of pool){
    let redundancy=0
    for(const p of chosen){
-    const together=c.item.floors.some(f=>p.item.floors.includes(f))
+    // Sharing a batch does not imply a shared scene.
+    const batch=c.item.batchSource||p.item.batchSource
+    const together=batch?c.item.floors[0]===p.item.floors[0]:c.item.floors.some(f=>p.item.floors.includes(f))
     if(!together)continue
     if(c.item.content.trim()===p.item.content.trim()&&!c.details.length){redundancy=101;break}
-    if(full||c.details.length||/\d/.test(c.item.content))continue
+    if(batch||full||c.details.length||/\d/.test(c.item.content))continue
     const sim=cosine(vectors[c.id]?.[1],vectors[p.id]?.[1])
     redundancy=Math.max(redundancy,sim>.97?25:sim>.93?15:sim>.87?5:0)
    }
@@ -217,7 +219,8 @@ export function recall({rows,query,dict='',vectors={},qv,opts={},history={}}){
   if(c.details.length)out.细节=c.details.map(d=>d.content)
   c.out=out;chosen.push(c);for(const f of c.item.floors)covered.add(f)
  }
- const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0])
+ const order=new Map(rows.map((r,i)=>[r.id,i]))
+ const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0]||order.get(a.id)-order.get(b.id))
  // Undated memories keep their floor slots. Sort the dated slots by story date and clock.
  const stamp=r=>{
   const time=r.tags.find(t=>t[0]==='时间')?.at(-1).match(/(\d{1,2})[:：](\d{2})/)

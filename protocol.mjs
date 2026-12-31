@@ -5,10 +5,9 @@ export const prompts={
 <Operations>
 UPDATE|人物>姓名>当前状态>所在地点|新地点
 </Operations>`,
- small:`按叙事场景和事件归纳指定正文，一次输出完整 Memory，内含一个或多个 Thing，每个附零或多个 Detail。Floor 填来源数字，可用逗号或区间，仅用本批楼号，所有 Thing 合计必须覆盖本批实际提供的每个 floor，允许重叠。楼号从 0 起，可能不连续，不要补写跳过的楼层。Tag 每行 分类|值,值 或 分类|归属人物|值,值。人物|姓名|主要/次要/提及。取有区分度的分类，按需填写：`+labels.join('、')+`。保留原因、结果、专名、约定和数字。影响后续剧情的起因、转折和承诺写进事件正文。每个细节保留独立背景。Related 可选，仅引用 prior 中的事件，每行原样复制该事件的内部键|关系，例如直接起因、事件延续、约定、伏笔、相似经历。示例仅为格式：
+ small:`按叙事场景和事件归纳指定正文，一次输出完整 Memory，内含一个或多个 Thing，每个附零或多个 Detail。Tag 每行 分类|值,值 或 分类|归属人物|值,值。人物|姓名|主要/次要/提及。取有区分度的分类，按需填写：`+labels.join('、')+`。保留原因、结果、专名、约定和数字。影响后续剧情的起因、转折和承诺写进事件正文。每个细节保留独立背景。Related 可选，仅引用 prior 中的事件，每行原样复制该事件的内部键|关系，例如直接起因、事件延续、约定、伏笔、相似经历。示例仅为格式：
 <Memory>
 <Thing>
-<Floor>1-3</Floor>
 <Tag>
 人物|甲|主要
 事件|赠礼
@@ -59,22 +58,11 @@ export function parse(text,kind,preview=false){
   }
   const related=lines(field(n,'Related',false)).map(split)
   if(related.some(r=>r.length!==2||!/^E[0-9a-f]+$/.test(r[0])||!r[1]))throw Error('Related 格式错误')
-  return {...summary(n),related,source:field(n,'Floor'),details:list(n,'Detail').map(summary)}
+  return {...summary(n),related,details:list(n,'Detail').map(summary)}
  })}
 }
 export function lines(s){return s.trim().split(/\r?\n/).map(l=>l.trim()).filter(Boolean)}
 export function split(s){return s.replace(/\\\|/g,'\u0001').split(/[|｜]/).map(v=>v.replaceAll('\u0001','|').trim())}
-export function floors(s,start,end){
- const ids=new Set()
- for(const v of s.split(/[,，、]/)){
-  const m=v.trim().match(/^(\d+)(?:\s*[-~至]\s*(\d+))?$/)
-  if(!m)throw Error('来源楼层格式错误 '+v)
-  const a=+m[1],b=+(m[2]||m[1])
-  if(a<start||b>end||b<a||b-a>2000)throw Error('来源楼层越界 '+v)
-  for(let i=a;i<=b;i++)ids.add(i)
- }
- return [...ids].sort((a,b)=>a-b)
-}
 export function change(table,operations,locked=[]){
  const next=structuredClone(table)
  if(!operations.length)throw Error('无操作请返回 NOOP')
