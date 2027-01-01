@@ -81,12 +81,12 @@ test('reject stale result after edit',async t=>{
  await call('sync',{hashes:['1','3']})
  await assert.rejects(call('repair',{id,text}))
 })
-test('25 distinct events even with 30 details in the first one',()=>{
+test('25 slices total even with 30 details in the first event',()=>{
  const rows=Array.from({length:27},(_,i)=>({id:'E'+(i+1),content:'城堡晚宴 第'+i+'幕',tags:[['事件','城堡晚宴']],floors:[i+1]}))
  for(let n=0;n<30;n++)rows.push({id:'D'+n,content:'城堡晚宴服饰'+n,tags:[['事件','城堡晚宴']],parent:'E1'})
  const r=recall({rows,query:'城堡晚宴',opts:{min:1,detail:1}})
- assert.equal(new Set(r.chosen.map(e=>e.id)).size,25)
- assert.equal(r.chosen.find(e=>e.id==='E1').details.length,30)
+ assert.equal(r.chosen.reduce((n,c)=>n+1+c.details.length,0),25)
+ assert.ok(r.chosen.find(e=>e.id==='E1').details.length<25)
  assert.equal(recall({rows,query:'大海'}).chosen.length,0)
 })
 test('synonyms, support for real vectors and event traversal',()=>{
@@ -124,7 +124,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.15')
+ assert.equal(r.ver,'0.1.0-alpha.16')
 })
 
 import {createServer} from 'node:http'
@@ -776,11 +776,11 @@ test('provider request mapping for blank and explicit sampling fields',()=>{
   assert.equal(options[gen?'maxOutputTokens':'max_tokens'],8000)
  }
 })
-test('event count follows the material while retrieval only limits distinct parents',()=>{
+test('unbounded input events, oversized single result skipped',()=>{
  const events=Array.from({length:35},(_,i)=>'<Thing><Floor>0</Floor><Tag>事件|寻找</Tag><Content>寻找第'+i+'件物品</Content></Thing>')
  assert.equal(parse('<Memory>'+events.join('')+'</Memory>','small').items.length,35)
  const rows=[{id:'E1',content:'寻找失物'.repeat(2000),tags:[['事件','寻找失物']],floors:[0]}]
- assert.equal(recall({rows,query:'寻找失物',opts:{min:1,budget:1}}).chosen.length,1)
+ assert.equal(recall({rows,query:'寻找失物',opts:{min:1,budget:1}}).chosen.length,0)
 })
 
 test('independent site and preset writes, scoped binding and encrypted model listing',async t=>{
@@ -1200,10 +1200,14 @@ test('full tables never call embeddings and manual reranking reuses a cached vec
  const compound='小林最初藏在哪里？后来怎么修好木盒？'
  const result=await call('manualRecall',{query:compound})
  assert.equal(result.parts.length,2)
- assert.equal(calls.at(-1).length,4)
+ assert.equal(calls.at(-1).length,2)
  const n=calls.length
  const again=await call('manualRecall',{query:compound,replay:true,opts:{floor:0}})
  assert.ok(again.cached)
+ for(const opts of [{limit:0},{tokenLimit:0}]){
+  const off=await call('manualRecall',{query,opts})
+  assert.equal(off.yaml,'')
+ }
  assert.equal(calls.length,n)
 })
 
@@ -1232,7 +1236,7 @@ test('names are useful alone, never sufficient for an unrelated activity, paraph
  rows.push({id:'D1',content:'沈禾承诺“明日以青焰再铸霜雪·照海”',tags,parent:'E1',floors:[2]})
  const vectors=Object.fromEntries(rows.map((r,i)=>[r.id,[[.5,.866],i<2||i===6?[1,0]:[0,1]]]))
  const run=(query,qv,fv)=>recall({rows,query,qv,fv,vectors})
- assert.equal(run('陆青沈禾').chosen.length,6)
+ assert.equal(run('陆青沈禾').chosen.length,2)
  assert.equal(run('陆青和沈禾在湖边比赛钓鱼，谁钓到了最大的鱼？',[.5,.866],[0,-1]).yaml,'')
  const exact=run('霜雪·照海是怎么折断的？沈禾后来答应了什么？')
  assert.equal(exact.chosen.length,2);assert.match(exact.yaml,/青焰/)
@@ -1266,7 +1270,7 @@ test('Alpha 15 covers two separate actions under a hard limit without needing an
  const rows=['潜伏房梁骤然发难，以冰绳封锁退路','举起佩刀迎战，长刀震断','心有歉意','沐浴后休息','对坐饮茶','承诺为残断的长刀重新淬炼续接'].map((content,i)=>({id:'E'+i,content,tags:[['人物','陆青','主要'],['人物','沈禾','主要']],floors:[i+1]}))
  const run=query=>recall({rows,query,opts:{limit:2}})
  const r=run('陆青最初藏在哪里，用什么东西偷袭了沈禾？后来沈禾打算用什么办法修好他的佩刀？')
- assert.deepEqual(r.chosen.map(e=>e.id),['E0','E5'])
+ assert.deepEqual(r.chosen.map(e=>e.id).sort(),['E0','E5'])
  assert.match(r.yaml,/房梁[\s\S]*续接/)
  assert.deepEqual(new Set(run('那件陪伴他征战多年的兵器是怎么毁掉的？后来谁愿意帮他修好？').chosen.map(e=>e.id)),new Set(['E1','E5']))
  assert.equal(run('陆青和沈禾上次一起去海边钓鱼的时候，究竟是谁先钓到了那条最大的鱼？').yaml,'')
@@ -1405,5 +1409,99 @@ test('Alpha 15 model catalog clamps explicit output limit only and refresh inter
  await call('interruptJob',{id})
  assert.equal((await call('log',{id})).status,'interrupted')
  await assert.rejects(call('repair',{id,fromProvider:true,text}),/已结束/)
+ assert.equal((await call('status')).until.small,0)
+})
+
+import {estimate} from './select.mjs'
+import {prepareLex} from './lexicon.mjs'
+import {question} from './focus.mjs'
+const scenes=(...texts)=>texts.map((content,i)=>({id:'E'+i,content,tags:[['人物','陆青','主要'],['人物','沈禾','主要']],floors:[i]}))
+test('Alpha 16 budgets use the serialized YAML and count required parent plus detail',()=>{
+ const rows=scenes('两人检查了船舱。')
+ rows.push({id:'D0',parent:'E0',content:'“青色暗格”中有三颗{{珍珠}}。',tags:[],floors:[0]})
+ const run=opts=>recall({rows,opts,query:'青色暗格'})
+ const normal=run({})
+ assert.deepEqual(normal.budget,{limit:25,slices:2,tokenLimit:4000,tokens:estimate(normal.yaml),peopleLimit:2})
+ assert.match(normal.yaml,/暗格/)
+ assert.equal(run({limit:1}).yaml,'')
+ assert.equal(run({tokenLimit:normal.budget.tokens-1}).yaml,'')
+ assert.equal(run({tokenLimit:normal.budget.tokens}).yaml,normal.yaml)
+ assert.equal(run({tokenLimit:0}).yaml,'')
+})
+test('Alpha 16 skips oversized events, respects 0, extended slice bounds and unrounded UTF-16 costs',()=>{
+ const rows=scenes('港口灯塔'.repeat(2000),...Array.from({length:42},(_,i)=>'港口灯塔亮起 '+i+' 🏮'))
+ const run=opts=>recall({rows,query:'港口灯塔',opts})
+ for(const tokenLimit of [0,10,100,200,3999]){
+  const r=run({limit:40,tokenLimit})
+  assert.ok(estimate(r.yaml)<=tokenLimit);assert.equal(estimate(r.yaml),r.budget.tokens)
+  assert.ok(r.chosen.every(c=>c.id!=='E0'))
+ }
+ assert.equal(run({limit:40}).chosen.length,40)
+})
+test('Alpha 16 ranks clothing attributes over a shared scene and separates format instructions',()=>{
+ const rows=scenes('在温泉汤池解下外袍。','穿着红衣进城。','从仓库取来蚕丝织就的月白长袍，换上长袍。','用表格回答问题。')
+ const query='沈禾从汤池出来以后，穿上了一件什么颜色、什么材质的衣服？'
+ assert.equal(recall({rows,query,opts:{limit:1}}).chosen[0].id,'E2')
+ assert.equal(question(query+'请用表格回答。').replace(/[。]+$/,''),query)
+ assert.equal(recall({rows,query:query+'请用表格回答。',opts:{limit:1}}).chosen[0].id,'E2')
+})
+test('Alpha 16 person safety net is conditional, capped and suppresses table duplicates',()=>{
+ const rows=scenes('陆青答应送信。','二人初遇。','互相道歉。','各自回房。')
+ const query='陆青望着沈禾，沉默了许久，忽然轻轻叹了口气。'
+ const run=opts=>recall({rows,query,opts})
+ assert.deepEqual(run({}).chosen.map(c=>c.id),['E0','E1'])
+ assert.equal(run({peopleLimit:0}).yaml,'')
+ assert.equal(run({peopleLimit:1}).chosen.length,1)
+ const lex=prepareLex(rows,query,'',{事项:{送信:{内容:'陆青答应送信。'}}})
+ assert.doesNotMatch(recall({rows,query,lex}).yaml,/答应送信/)
+ assert.equal(recall({rows,query:'陆青在湖边钓鱼用的什么鱼竿？'}).yaml,'')
+})
+test('Alpha 16 graph supplements only after direct hits and never follows a cycle twice',()=>{
+ const rows=scenes('灯塔失火','雨停水涨','港口封航','灯塔熄灭')
+ rows[0].related=[['E1','起因']];rows[1].related=[['E2','延续'],['E0','结果']]
+ const run=opts=>recall({rows,query:'灯塔失火',opts})
+ assert.deepEqual(run({limit:2}).chosen.map(x=>x.id),run({limit:2,graph:false}).chosen.map(x=>x.id))
+ const r=run({});assert.equal(r.chosen.length,4)
+ const [a,b]=r.chosen.slice(-2)
+ assert.equal(a.reason,'关联补充');assert.ok(b.graph<a.graph&&a.graph<=6)
+ assert.deepEqual(b.path,['E0','E1','E2'])
+})
+test('Alpha 16 the selected evidence changes the coverage bonus without reserving seats',()=>{
+ const rows=scenes('红莲渡口开门','红莲渡口关门','雪原猎雁归来')
+ const r=recall({rows,query:'红莲渡口，雪原猎雁。',opts:{min:1,limit:3}})
+ const same=r.chosen.filter(e=>e.id!=='E2')
+ assert.ok(same[0].coverageBonus>0)
+ assert.equal(same[1].coverageBonus,0)
+ assert.ok(r.chosen.find(e=>e.id==='E2').coverageBonus>0)
+})
+test('Alpha 16 distinguish reversed transfer and preserve historical context',()=>{
+ const rows=scenes('沈禾把银哨交给陆青。','陆青把银哨交给沈禾。')
+ assert.equal(recall({rows,query:'陆青把银哨交给沈禾',opts:{limit:1}}).chosen[0].id,'E1')
+ const past=scenes('陆青手持银哨。')
+ const run=query=>recall({rows:past,query,lex:prepareLex(past,query,'',{物品:{银哨:{持有人:'沈禾'}}})})
+ const cur=run('陆青手持银哨')
+ assert.match(cur.yaml,/当前持有人为沈禾/)
+ assert.equal(cur.budget.tokens,estimate(cur.yaml))
+ assert.doesNotMatch(run('回忆当初陆青手持银哨').yaml,/当前持有人/)
+})
+test('Alpha 16 literal quotes can ride a relevant parent only if both fit',()=>{
+ const rows=scenes('二人约定清晨出发。')
+ rows.push({id:'D0',parent:'E0',content:'“天一亮我就来接你。”',tags:[],floors:[0]})
+ const run=limit=>recall({rows,query:'清晨出发的约定，原话怎么说？',opts:{limit}})
+ assert.match(run(2).yaml,/天一亮/)
+ assert.doesNotMatch(run(1).yaml,/天一亮/)
+})
+test('Alpha 16 preview exposes ordered roles and cleaned messages, no task created; settings round trip',async t=>{
+ const call=makeState(t);await setup(call)
+ const {config}=await call('config')
+ config.options={tokenLimit:2800,peopleLimit:1,limit:36}
+ await call('save',{config});assert.deepEqual((await call('config')).config.options,config.options)
+ for(const options of [{limit:101},{peopleLimit:-1},{tokenLimit:1.1}]){
+  await assert.rejects(call('save',{config:{...config,options}}))
+ }
+ const result=await call('preview',{kind:'small',end:2,messages:rawInputs([1,2])})
+ assert.equal(result.sequence.map(m=>'['+m.role+']\n'+m.content).join('\n\n'),result.prompt)
+ assert.deepEqual(result.cleaned.map(x=>x.floor),[1,2])
+ assert.equal(result.cleaned.map(m=>m.text).join('').length,result.after)
  assert.equal((await call('status')).until.small,0)
 })

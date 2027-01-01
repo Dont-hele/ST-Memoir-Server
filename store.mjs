@@ -9,7 +9,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.15'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.16'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -486,7 +486,7 @@ async function promptFor(kind,cfg,state,start,end,messages,rows,plan,rawOpening)
  messages=input.map(({floor,name,text})=>({floor,name,text}))
  const sequence=renderPlan(plan,{start,end,messages,prior,table:state.table,dictionary:relatedTerms({...state.meta.terms,...manualTerms(state.manual||"")},messages),locked:[...cfg.locks,...state.meta.locks],extra:cfg.extra?.[kind]||''})
  const prompt=plan.messages?sequence.map(m=>'['+m.role+']\n'+m.content).join('\n\n'):sequence[0].content
- return {sequence,prompt,after:input.reduce((n,x)=>n+x.text.length,0)}
+ return {sequence,prompt,cleaned:messages,after:input.reduce((n,x)=>n+x.text.length,0)}
 }
 function checkedTable(before,value,locks,manual=false){
  const record=x=>x&&typeof x==='object'&&!Array.isArray(x)
@@ -868,7 +868,8 @@ function health(db,state,cfg,rules,hidden,em){
 
 function checkOptions(opts){
  if(!opts||typeof opts!=='object'||Array.isArray(opts))throw Error('请填写评分配置对象')
- if(opts.limit!=null&&(!Number.isInteger(opts.limit)||opts.limit>25)||opts.sim>1)throw Error('请检查评分范围与事件上限')
+ if(opts.limit!=null&&(!Number.isInteger(opts.limit)||opts.limit>100)||opts.sim>1)throw Error('请检查评分范围与切片上限')
+ for(const [k,max] of [['tokenLimit',1000000],['peopleLimit',25]])if(opts[k]!==undefined&&(!Number.isInteger(opts[k])||opts[k]<0||opts[k]>max))throw Error(k+' 需为 0–'+max+' 的整数')
  if(opts.weights&&(typeof opts.weights!=='object'||Array.isArray(opts.weights)))throw Error('评分权重需要对象')
  if(opts.weights&&Object.keys(opts.weights).some(k=>!['E','D'].includes(k)))throw Error('仅支持事件和细节两组权重')
  if(opts.floor!=null&&(!Number.isInteger(opts.floor)||opts.floor<0||opts.floor>25))throw Error('保底需为 0–25 的整数')
@@ -991,7 +992,7 @@ export async function rpc(root,b,admin){
    ]
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
-  if(action==='config')return {ver,admin,capabilities:['v15','v14','sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
+  if(action==='config')return {ver,admin,capabilities:['v16','v15','v14','sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
    const {kind}=b
    if(kind&&!tasks.includes(kind))throw Error('无效任务')
@@ -1355,12 +1356,12 @@ export async function rpc(root,b,admin){
    const plan=getPlan(plans,k)
    const replace=sandbox?snapshot(db,state,k,start,end):null
    const before=replace&&k==='table'?historical(db,state,replace):state
-   const {sequence,prompt,after}=await promptFor(k,cfg,before,start,end,input,rows,plan,jobRules.localBindings.rawOpening??jobRules.bindings.rawOpening??true)
+   const {sequence,prompt,after,cleaned}=await promptFor(k,cfg,before,start,end,input,rows,plan,jobRules.localBindings.rawOpening??jobRules.bindings.rawOpening??true)
    if(revision!==db.get('revision',0)||list(db).until[k]!==state.until[k]||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
    if(action==='preview'){
     const body=c.kind==='st'?{messages:sequence,max_tokens:c.max,stream:c.stream!==false,...sampling(c),...thinking(c)}:request(c,sequence).body
     const filtered=JSON.parse(JSON.stringify(body,(key,v)=>/api.?key|token$|secret|auth|password|cookie/i.test(key)?'***':v))
-    return {body:filtered,params:safeParams(c),replace,model:c.model,plan:plan.name,prompt,included:included||input.map(x=>x.floor),before:input.reduce((n,x)=>n+x.text.length,0),after}
+    return {body:filtered,sequence,cleaned,params:safeParams(c),replace,model:c.model,plan:plan.name,prompt,included:included||input.map(x=>x.floor),before:input.reduce((n,x)=>n+x.text.length,0),after}
    }
    const raced=checkStart()
    if(raced)return raced
@@ -1405,18 +1406,18 @@ export async function rpc(root,b,admin){
    delete opts.budget
    checkOptions(opts)
    const lex=prepareLex(state.rows,query,dict,state.table,state.meta)
-   let fv=trial?source.fv:null,sv=trial?source.sv||[]:[]
+   let fv=trial?source.fv:null
    const embedStart=Date.now()
-   if(!trial&&count){
+   if(!trial&&count&&opts.limit!==0&&opts.tokenLimit!==0){
     const inputs=[lex.q]
     if(lex.focus&&opts.dual!==false)inputs.push(lex.focus)
     const send=items=>embed({...em,signal:AbortSignal.timeout(10000)},items.map(x=>(em.queryPrefix||'')+x))
     try{
-     const results=await send([...inputs,...lex.parts])
-     qv=results[0];fv=inputs.length===2?results[1]:null;sv=results.slice(inputs.length)
+     const results=await send(inputs)
+     qv=results[0];fv=inputs.length===2?results[1]:null
     }
     catch{
-     if(inputs.length+lex.parts.length>1)try{[qv]=await send([lex.q]);warning='多查询不可用，已回退单查询'}catch{}
+     if(inputs.length>1)try{[qv]=await send([lex.q]);warning='多查询不可用，已回退单查询'}catch{}
      if(!qv)warning='向量服务失败，本轮使用关键词和结构化检索'
     }
    }
@@ -1427,7 +1428,7 @@ export async function rpc(root,b,admin){
    const statKey='stats:'+(em?ns(em):'off')
    const history=trial?source.history:db.get(statKey,{})
    const embedding=Date.now()-embedStart
-   const r=recall({rows:state.rows,query,dict,vectors,qv,sv,fv:opts.dual===false?null:fv,lex,opts,history})
+   const r=recall({rows:state.rows,query,dict,vectors,qv,fv:opts.dual===false?null:fv,lex,opts,history})
    const bounds=new Map(state.batches.flatMap(b=>b.events.map(id=>[id,[b.start,b.end]])))
    for(const e of [...r.chosen,...r.skipped])if(e.item.batchSource)e.item.range=bounds.get(e.id)
    r.times.查询向量=embedding
@@ -1437,14 +1438,14 @@ export async function rpc(root,b,admin){
     if(!trial){
      manualCache.delete(path)
      if(manualCache.size>=32)manualCache.delete(manualCache.keys().next().value)
-     manualCache.set(path,{at:started,query,identity,version,qv,fv,sv,history,warning})
+     manualCache.set(path,{at:started,query,identity,version,qv,fv,history,warning})
     }
     const details=state.rows.filter(x=>x.parent).length
     return {...r,warning,opts,ms:Date.now()-started,vector:!!qv,count,details,events:state.rows.length-details}
    }
    if(!trial)db.tx(()=>{
     db.put(statKey,r.stats)
-    db.put('record',{result,identity,query,qv,fv,sv,history})
+    db.put('record',{result,identity,query,qv,fv,history})
    })
    return trial?result:{yaml:r.yaml,table:result.table,warning,until:state.until,covered:state.covered}
   }

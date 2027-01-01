@@ -1,3 +1,5 @@
+import {stop,analyse,question} from './focus.mjs'
+import {select} from './select.mjs'
 import {expansions} from './language.mjs'
 import {prepareLex} from './lexicon.mjs'
 import {yaml} from './protocol.mjs'
@@ -63,7 +65,7 @@ function structure(row,q,resolve,weight){
  return {m:Math.min(1,hit/25),penalty,evidence}
 }
 function unit(v){const mag=Math.sqrt(v.reduce((a,x)=>a+x*x,0))||1;return v.map(x=>x/mag)}
-export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex(rows,query,dict),opts={},history={}}){
+export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,query,dict),opts={},history={}}){
  const {q,resolve,vocab,people,focus,core}=lex
  const began=performance.now()
  const texts=rows.map(r=>vectorText(r).map(resolve))
@@ -89,32 +91,20 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
  }
  const bm=[0,1].map(k=>engine(texts.map(t=>t[k]),tokenize))
  const specific=!!focus, namesOnly=people.length&&!specific
- const stop=/^(作为|那件|事情|后来|最后|怎么|什么|愿意|一起|两个|如何|那条|当年|曾经|多年|答应|帮他|当时|发生|那个|还是|为何|究竟|最大|他们|这个|然后|时候|他的|她的|其中|当初|后来|之前|之后|给他|自己|究竟|谁先|到底|是否|了他)$/
- const coreText=clean(core)
- const meaningful=uniq(tokenize(focus||q)).filter(w=>w.length>1&&index.get(w)?.kind!=='人物'&&weight(w)>0&&coreText.includes(w)&&!stop.test(w))
- const compounds=meaningful.filter(w=>w.length>2&&index.has(w))
- const terms=meaningful.filter(w=>w.length>2||!compounds.some(x=>x.includes(w)))
- const qs=new Map(uniq(tokenize(q)).filter(w=>!stop.test(w)).map(t=>[t,namesOnly?1:weight(t)*(t.length===2&&compounds.some(x=>x.includes(t))?.15:1)]))
- const parts=lex.parts||[], extra=namesOnly?[]:expansions(focus||q,lex.layers||[],opts.common!==false).filter(x=>!stop.test(x.from)&&!stop.test(x.to))
+ const lookupText=question(q)
+ const parts=lex.parts||[], extra=namesOnly?[]:expansions(question(focus||q),lex.layers||[],opts.common!==false).filter(x=>!stop.test(x.from)&&!stop.test(x.to))
+ const {sparse,terms,quality,topics,inspect}=analyse(lex,tokenize,index,clean,weight,extra)
+ const qs=new Map(uniq(tokenize(lookupText)).filter(w=>!stop.test(w)).sort((a,b)=>quality(b)-quality(a)).slice(0,384).map(t=>[t,namesOnly?1:weight(t)*quality(t)]))
  for(const x of extra)for(const w of tokenize(x.to))if(!qs.has(w))qs.set(w,x.factor*weight(w))
- const partTerms=parts.map(t=>terms.filter(w=>clean(t).includes(w)))
- const actionWords=new Set(extra.filter(x=>x.type==='ACTION').map(x=>x.from))
  const features=rows.map((r,i)=>{
-  const f=structure(r,q,resolve,namesOnly?()=>1:weight)
+  const f=structure(r,lookupText,resolve,namesOnly?()=>1:weight)
   const doc=clean(texts[i].join(' '))
   const hits=terms.filter(w=>doc.includes(w)),related=extra.filter(x=>weight(x.to)>0&&doc.includes(clean(x.to)))
   const v=vectors[r.id]?.[1],semantic=fv?cosine(v,fv):null
-  const affinities=sv.map(a=>cosine(v,a))
-  const support=partTerms.map((ws,j)=>{
-   const direct=ws.filter(w=>doc.includes(w))
-   const links=related.filter(x=>parts[j].includes(x.from))
-   const action=links.some(x=>x.type==='ACTION')||direct.some(w=>actionWords.has(w))
-   const strength=Math.max(affinities[j]||0,direct.length?.84:0,...links.map(x=>x.factor))
-   return strength+(action?.4:0)+Math.min(.12,.04*(links.length+direct.length))
-  })
   const named=people.some(t=>doc.includes(clean(t.name)))
-  const weak=specific&&!hits.length&&!related.length&&!f.evidence.some(x=>!x.startsWith('人物 '))&&Math.max(semantic||0,...affinities)<=(opts.sim??.35)
-  return {...f,hits,related:related.map(x=>x.to),affinities,support,named,semantic,weak}
+  const local=inspect(texts[i][1],doc,hits,related)
+  const weak=specific&&!local.target&&!hits.some(w=>quality(w)>.45)&&!related.length&&!f.evidence.some(x=>!x.startsWith('人物 '))&&(semantic||0)<=(opts.sim??.35)
+  return {...f,...local,hits,related:related.map(x=>x.to),named,semantic,weak}
  })
  const indexed=performance.now()
  const channels=[0,1].map(k=>rows.map(r=>vectors[r.id]?.[k]))
@@ -125,7 +115,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
   for(const k of [0,1])columns.push(channels[k].map((v,i)=>{
    const full=cosine(v,V?.[k])
    const main=specific&&fv?.length?.25*full+.75*(k?features[i].semantic:cosine(v,fv)):full
-   return sv.length?Math.max(main,.9*Math.max(...(k?features[i].affinities:sv.map(a=>cosine(v,a))))+.1*main):main
+   return main
   }),bm[k](search))
   const ranks=columns.map((scores,j)=>{
    const index=new Map()
@@ -146,9 +136,10 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
    const basis=baseWeights[kind]||weights[kind]
    const scaled=basis.map((n,j)=>{
     if(!n||!ranks[j].size)return 0
-    if(j%2===0)return n
-    const peak=Math.max(...Array.from(ranks[j].keys(),i=>columns[j][i]))
-    return n*Math.min(1,peak/.8)*(.75+.25*Math.min(1,ranks[j].size/3))
+    const active=Array.from(ranks[j].keys(),i=>columns[j][i])
+    const peak=active[0],contrast=(peak-active.at(-1))/Math.max(.01,peak)
+    const trust=.8+.2*Math.min(1,contrast*2)
+    return j%2===0?n*trust:n*trust*Math.min(1,peak/.8)*(.75+.25*Math.min(1,ranks[j].size/3))
    })
    const sum=scaled.reduce((a,b)=>a+b,0)
    adapted[kind]=scaled.map(x=>sum?100*x/sum:0)
@@ -169,18 +160,23 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
    const absolute=total?Q/total:0,relative=total?R/total:0
    const base=100*absolute*(.75+.25*relative)
    const matched=hits.length&&(w[1]&&ranks[1].has(i)||w[3]&&ranks[3].has(i))
-   const strength=matched?Math.min(.79,.45+.12*(hits.length-1)+.19*hits.length/terms.length):related.length&&(w[1]||w[3])?Math.max(...extra.filter(x=>related.includes(x.to)).map(x=>x.factor))*.7:0
+   const f=features[i],qualityHit=hits.reduce((n,t)=>Math.max(n,quality(t)),0)
+   const strength=matched?Math.min(.79,(.45+.09*(hits.length-1)+.19*hits.length/terms.length)*Math.min(1,qualityHit)):related.length&&(w[1]||w[3])?Math.max(...extra.filter(x=>related.includes(x.to)).map(x=>x.factor))*.7:0
    const confidence=w[2]>0&&ranks[2].has(i)?Math.max(0,columns[2][i]-.4)*.86:0
    const tag=(w[1]||w[3])?.32*m:0,boost=Math.max(confidence,strength,tag,namesOnly&&named&&total?.54:0)
-   const direct=weak?0:Math.min(100,base+(100-base)*boost)
-   return {i,id:row.id,raw,...features[i],absolute,relative,base,boost,direct,graph:0,prf:0}
+   const agreement=w.filter((n,j)=>n&&ranks[j].get(i)<=3).length
+   const consensus=Math.max(0,agreement-1)*1.5
+   const signal=!!(matched||related.length&&(w[1]||w[3])||tag||base||f.target&&(w[1]||w[3]))
+   const localGain=f.adjustment+(row.parent?f.detailBonus:0)+(f.target?12:0)
+   const direct=weak||sparse||!signal?0:Math.min(100,Math.max(0,base+(100-base)*boost+consensus+localGain))
+   return {i,id:row.id,raw,...f,absolute,relative,base,boost,consensus,direct,graph:0,prf:0}
   })
  }
  const first=rank(qs,[qv,qv],true),ranked=performance.now()
  const sorted=first.filter(x=>!x.penalty).sort((a,b)=>b.direct-a.direct)
  const byId=new Map(first.map(x=>[x.id,x]))
  const intent=/为什么|起因|为何|怎么会/.test(q)?/起因|前置/:/后来|结果/.test(q)?/结果|延续/:/约定|承诺/.test(q)?/约定|承诺/:/a^/
- const edges=new Map(),concepts=new Map()
+ const edges=new Map(),concepts=new Map(),explicit=new Set()
  function link(a,b,w){
   if(!byId.has(a)||!byId.has(b)||a===b)return
   if(!edges.has(a))edges.set(a,new Map())
@@ -189,6 +185,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
  for(const r of rows){
   for(const [dest,why] of r.related||[]){
    const w=/起因/.test(why)?.95:/结果|延续|承诺|伏笔/.test(why)?.9:/相似/.test(why)?.6:.75
+   explicit.add(r.id+'|'+dest);explicit.add(dest+'|'+r.id)
    link(r.id,dest,Math.min(1,w+(intent.test(why)?.08:0)));link(dest,r.id,.8)
   }
   if(r.parent){link(r.id,r.parent,.9);link(r.parent,r.id,.65)}
@@ -209,8 +206,9 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
    for(const [to,w] of [...(edges.get(id)||[])].sort((a,b)=>b[1]-a[1]).slice(0,10)){
     if(trail.includes(to))continue
     const item=byId.get(to),g=score*(full?Math.min(1,w*1.1):w)*(trail.length>1?.85:1)
-    if(item.weak||specific&&!full&&item.direct<15)continue
-    if(g>item.graph){item.graph=g;item.path=[...trail,to]}
+    if(item.penalty||item.direct===0&&!explicit.has(id+'|'+to))continue
+    const bonus=Math.min(6,g*.06)*(trail.length===1?1:.55)
+    if(bonus>item.graph){item.graph=bonus;item.path=[...trail,to]}
     if(trail.length===1&&g>=30&&!item.penalty)visit(to,g,[...trail,to])
    }
   }
@@ -228,7 +226,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
   const w=feedback.map((x,i)=>(x.direct/100)**2/Math.log2(2+i))
   const total=w.reduce((s,v)=>s+v,0)
   feedback.forEach((x,i)=>{
-   for(const word of uniq(tokenize(texts[x.i].join(' '))))if(!qs.has(word)&&weight(word)>.4)feedbackTerms.set(word,(feedbackTerms.get(word)||0)+w[i]/total)
+   for(const word of uniq(tokenize(texts[x.i].join(' '))))if(!stop.test(word)&&!qs.has(word)&&weight(word)>.4)feedbackTerms.set(word,(feedbackTerms.get(word)||0)+w[i]/total)
   })
   expanded=[...feedbackTerms].sort((a,b)=>b[1]-a[1]).slice(0,12)
   const newQ=new Map([...qs].map(([t])=>[t,(1-mix)*qs.get(t)]))
@@ -246,64 +244,27 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
  }
  const events=new Map()
  for(const s of first){
-  const [h,m,l]=[s.direct,s.graph,s.prf].sort((a,b)=>b-a)
-  s.score=Math.max(0,h+(100-h)*(.3*m+.15*l)/100-s.penalty)
+  s.score=Math.max(0,Math.min(100,s.direct+Math.min(5,.05*s.prf))-s.penalty)
   if(!s.id.startsWith('E'))continue
-  events.set(s.id,{...s,details:[],item:rows[s.i]})
+  const phase=sparse&&s.named&&effective.E.some(Boolean)&&!s.represented&&!s.penalty?'person':!s.score&&s.graph&&!s.penalty?'graph':'direct'
+  const own=phase==='person'?s.priority:phase==='graph'?s.graph:s.score
+  events.set(s.id,{...s,phase,own,score:own,details:[],item:rows[s.i]})
  }
  for(const s of first){
-  const r=rows[s.i]
-  if(!r.parent||s.weak||s.direct<=0||Math.max(s.direct,s.prf)-s.penalty<(opts.detail??46))continue
-  const e=events.get(r.parent)
-  if(!e)continue
+  const r=rows[s.i],e=events.get(r.parent)
+  if(!e||sparse)continue
+  // A precise quote or number may be found through its parent.
+  if(s.detailBonus&&e.direct>=(opts.min??42)&&!s.penalty&&effective.D.some(Boolean)){
+   s.score=Math.max(s.score,Math.min(95,e.direct*.72+s.detailBonus))
+   s.inherited=true
+  }
+  if(s.score<=0||s.score<(opts.detail??46))continue
   if(e.direct>=(opts.min??42)&&e.item.content.includes(r.content)&&!/[“”「」0-9]|承诺|约定|答应/.test(r.content)){s.duplicate=true;continue}
-  e.score=Math.max(e.score,Math.max(0,s.score-e.penalty))
+  e.phase='direct';e.own=e.direct?e.own:0
   if(!e.details.some(d=>d.content===r.content))e.details.push({...s,content:r.content})
  }
- const pool=[...events.values()],chosen=[],covered=new Set(),skipped=[]
- const min=opts.min??42,limit=Math.min(25,opts.limit??25)
- const floor=Math.min(limit,opts.floor??3),intents=new Set()
- for(const e of pool)e.support=e.support.map((s,j)=>e.details.reduce((v,d)=>Math.max(v,d.support[j]),s))
- while(pool.length&&chosen.length<limit){
-  for(const c of pool){
-   let redundancy=c.deduction||0
-   for(const p of chosen.slice(-1)){
-    // Sharing a batch does not imply a shared scene.
-    const batch=c.item.batchSource||p.item.batchSource
-    const together=batch?c.item.floors[0]===p.item.floors[0]:c.item.floors.some(f=>p.item.floors.includes(f))
-    if(!together)continue
-    if(c.item.content.trim()===p.item.content.trim()&&!c.details.length){redundancy=101;break}
-    if(batch||full||c.details.length||/\d/.test(c.item.content))continue
-    const sim=cosine(vectors[c.id]?.[1],vectors[p.id]?.[1])
-    redundancy=Math.max(redundancy,sim>.97?25:sim>.93?15:sim>.87?5:0)
-   }
-   c.deduction=redundancy;c.final=c.score-redundancy
-  }
-  const top=pool.reduce((a,b)=>a.final>=b.final?a:b)
-  const eligible=e=>e.final>0&&(e.final>=min||chosen.length<floor&&top.final<min)
-  if(!eligible(top))break
-  let c=top
-  for(let j=0;j<parts.length;j++){
-   if(intents.has(j))continue
-   const merit=e=>e.support[j]*80+e.final*.4
-   const best=pool.reduce((p,e)=>eligible(e)&&e.support[j]>=.38&&(!p||merit(e)>merit(p))?e:p,null)
-   if(best){
-    c=best;c.intent=j+1;intents.add(j)
-    for(const [p,value] of c.support.entries())if(value>=1)intents.add(p)
-    break
-   }
-  }
-  pool.splice(pool.indexOf(c),1)
-  if(c.final<min){c.fallback=true;c.reason='保底入选'}
-  const t=c.item.tags,field=k=>t.filter(a=>a[0]===k).map(a=>a.at(-1)).join('、')
-  const out={时间:[field('日期'),field('时间')].filter(Boolean).join(' '),地点:field('地点'),天气:field('天气'),总结:c.item.content}
-  for(const k in out)if(!out[k])delete out[k]
-  if(c.details.length)out.细节=c.details.map(d=>d.content)
-  c.out=out;chosen.push(c);for(const f of c.item.floors)covered.add(f)
- }
- // The last selection may have reached the limit before another scoring pass.
- for(const e of pool)e.reason=e.weak&&!e.details.length?'仅匹配人物，缺少事件依据':e.final===0?'无有效匹配':e.deduction===101?'同批重复':e.final<min?(e.deduction?'相似度扣分后低于阈值':'低于事件阈值'):'超过事件上限'
- pool.sort((a,b)=>b.final-a.final)
+ // Link bonuses can order secondary evidence but never displace a direct allocation.
+ const {chosen,covered,floor,pool,exclusions,budget}=select(events,opts,full,cosine,vectors,sparse)
  const order=new Map(rows.map((r,i)=>[r.id,i]))
  const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0]||order.get(a.id)-order.get(b.id))
  // Undated memories keep their floor slots. Sort the dated slots by story date and clock.
@@ -315,13 +276,13 @@ export function recall({rows,query,dict='',vectors={},qv,fv,sv=[],lex=prepareLex
  let cursor=0
  chronological.forEach((e,i)=>{if(numDate(e.item))chronological[i]=dated[cursor++]})
  const selected=new Set(chosen.flatMap(c=>[c.id,...c.details.map(d=>d.id)]))
- const candidates=first.filter(s=>s.score>0||s.weak&&s.named).sort((a,b)=>b.score-a.score)
+ const candidates=first.filter(s=>s.score>0||s.graph||s.named).sort((a,b)=>b.score-a.score)
  const scoresByChannel=candidates.slice(0,100).map(s=>{
   const row=rows[s.i],parent=events.get(row.parent||s.id)
-  const reason=selected.has(s.id)?'入选':!row.parent?parent?.reason:s.weak?'缺少事件依据':s.duplicate?'事件正文已包含':Math.max(s.direct,s.prf)-s.penalty<(opts.detail??46)?'低于细节阈值':!parent?.out?'所属事件落选':'同事件细节重复'
+  const reason=selected.has(s.id)?'入选':!row.parent?parent?.reason:exclusions.get(s.id)||(s.duplicate?'事件正文已包含':s.weak&&!s.inherited?'缺少事件依据':s.score<(opts.detail??46)?'低于细节阈值':!parent?.out?'所属事件落选':'同事件细节重复')
   return {...s,reason,content:row.content.slice(0,120),parent:row.parent}
  })
  const paths=Object.fromEntries(uniq([...chosen,...pool.slice(0,100),...scoresByChannel].flatMap(x=>x.path||[])).map(id=>[id,rows[order.get(id)]?.content.slice(0,32)]))
  const times={分词与索引:indexed-began,四路检索:ranked-indexed,扩散与筛选:performance.now()-ranked}
- return {query,focus,parts,people:people.map(x=>x.name),extra,paths,effective,times,floor,dual:!!fv,stats,expanded,candidateCount:candidates.length,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,skipped:[...skipped,...pool].slice(0,100),yaml:chosen.length?yaml(chronological.map(c=>c.out)):'',channels:scoresByChannel}
+ return {query,focus,parts,topics,budget,people:people.map(x=>x.name),extra,paths,effective,times,floor,dual:!!fv,stats,expanded,candidateCount:candidates.length,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,skipped:pool.slice(0,100),yaml:chosen.length?yaml(chronological.map(c=>c.out)):'',channels:scoresByChannel}
 }

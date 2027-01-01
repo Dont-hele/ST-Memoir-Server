@@ -1,3 +1,4 @@
+import {question} from './focus.mjs'
 import {splitQuery} from './language.mjs'
 // Each committed table batch carries its own hidden metadata. Never serialize it into a story macro.
 export const blankMeta=()=>({terms:{},pending:{},locks:[],archive:[],tuning:{}})
@@ -136,5 +137,5 @@ export function prepareLex(rows,query,dict='',table={},meta=blankMeta()){
  const general=/人物关系|什么关系|经历过什么|发生过什么|所有往事|全部经历|完整经历|两人之间|是谁[？?]?$/u
  const core=focus.replace(/上次|以前|之前|后来|当时|一起|那个|时候|怎么|什么|为什么|究竟|他们|记得|是否|有没有|关于|知道|还记得|[的了是谁在和去与跟呢吗吧呀他她我你它曾又过都\s\p{P}\d]/gu,'')
  const specific=people.length>0&&core.length>=2&&!(general.test(focus)&&core.length<6)
- return {q,resolve,vocab,people,focus:specific?focus:'',core,parts:splitQuery(focus||q),layers:[['手写',manual],['故事',story]]}
+ return {q,resolve,vocab,people,table,focus:specific?focus:'',core,parts:splitQuery(question(focus||q)),layers:[['手写',manual],['故事',story]]}
 }

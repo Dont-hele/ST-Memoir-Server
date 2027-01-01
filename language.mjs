@@ -11,6 +11,8 @@ const extra=[
  'v 道歉 致歉 赔罪 认错 歉意',
  'v 安慰 安抚 抚慰 哄劝',
  'n 兵器 武器 佩刀 长刀 刀刃 刀剑 利刃',
+ 'v 穿上 换上 穿着 披上 更衣 穿戴',
+ 'n 衣服 衣物 衣裳 长袍 袍服 衣袍 外袍 衣衫',
  'n 房梁 屋梁 梁上 横梁',
  'n 汤池 浴池 温泉 热泉 汤泉',
  'v 医治 疗伤 治愈 治疗 愈合 包扎'
@@ -58,7 +60,10 @@ export function expansions(q,layers,enabled){
     const groups=lib.get(word)
     if(!groups)continue
     if(groups.length<=3||extra.includes(groups[0])){
-     const selected=extra.includes(groups[0])?[groups[0]]:groups
+     const context=q.slice(Math.max(0,i-32),i+n+32)
+     const preferred=groups.filter(g=>g.slice(1).some(t=>t!==word&&t.length>=2&&context.includes(t)))
+     // Ambiguous senses get a single, local vote only when nearby words support them.
+     const selected=extra.includes(groups[0])?[groups[0]]:groups.length===1?groups:preferred
      for(const [pos,...terms] of selected)for(const [rank,t] of terms.slice(0,12).entries())
       pairs.push({word,t,pos,rank,priority:extra.includes(groups[0])?2:pos==='v'?1:0,senses:selected.length})
     }
