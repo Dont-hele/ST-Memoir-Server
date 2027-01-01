@@ -1,3 +1,4 @@
+import {dictionary,lookup} from './language.mjs'
 import {blankMeta,decodeBatch,encodeBatch,applyLex,checkMeta,manualTerms,relatedTerms,prepareLex} from './lexicon.mjs'
 import {queryOptions,prepareQuery,sourcePolicies,presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
 import {DatabaseSync} from 'node:sqlite'
@@ -7,8 +8,8 @@ import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 
 import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.mjs'
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
-import {nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.14'
+import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.15'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -157,6 +158,7 @@ function siteSave(cfg,next,root,admin){
   if((site.purpose==='embedding')!==(p.kind==='embed'))throw Error('站点与模型预设用途不匹配')
   if(p.url&&p.url.replace(/\/+$/,'')!==site.url)throw Error('站点地址改变后请重新输入密钥，或检查站点绑定')
   if(p.body!=null){
+   if(/"(?:__proto__|constructor|prototype|reverse_proxy|proxy_password|custom_url|custom_include_headers|secret_id|chat_completion_source|additional_parameters)"\s*:/i.test(JSON.stringify(p.body)))throw Error('请求体不能修改路由或授权')
    if(/"(?:api[_-]?key|secret|password|access[_-]?token|authorization|cookie)"\s*:/i.test(JSON.stringify(p.body)))throw Error('请将鉴权信息填写在站点设置中')
    if(typeof p.body!=='object'||Array.isArray(p.body)||Object.keys(p.body).some(k=>['stream','contents','messages','model','input','__proto__','constructor'].includes(k)))throw Error('自定义请求体不能覆盖消息、模型或流式设置')
   }
@@ -192,7 +194,28 @@ function validatePrefs(input,cfg,plans){
  return result
 }
 
+const limitKey=c=>'maxOutput:'+hash([c.siteId,c.url,c.kind,c.model])
+const safeParams=c=>Object.fromEntries(['model','max','requested','stream','temperature','frequencyPenalty','presencePenalty','topP','topK','thinking','retries','retryDelay'].filter(k=>c[k]!=null).map(k=>[k,c[k]]))
+function transport(root,c,sequence,id){
+ return c.kind==='st'?{profile:c.model,max:c.max,stream:c.stream,sampling:{...sampling(c),...thinking(c)},retries:c.retries,retryDelay:c.retryDelay}:{native:nativeTask(root,c,sequence,id)}
+}
+function report(job,b){
+ if(b.stage)job.stage=String(b.stage).slice(0,64)
+ if(Number.isSafeInteger(b.attempt))job.attempt=b.attempt
+ if(Number.isInteger(b.http))job.http=b.http
+ if(b.reason)job.reason=String(b.reason).replace(/[^\w.-]/g,'').slice(0,64)
+ if(b.usage&&typeof b.usage==='object')job.usage=JSON.parse(JSON.stringify(b.usage,(_,v)=>typeof v==='number'||typeof v==='object'?v:undefined))
+ job.ms=Date.now()-job.at
+}
+function cleanError(e){
+ return String(e||'模型请求失败').replace(/(?:Bearer\s+|sk-|key=)[^\s"&,]+/gi,'***').replace(/https?:\/\/[^\s]+/g,'[站点]').slice(0,300)
+}
 function validateParams(p){
+ if(p?.thinking!=null){
+  const {format,mode,effort,budget}=p.thinking
+  if(!['','deepseek','openai','gemini','anthropic','custom'].includes(format)||!['default','enabled','disabled'].includes(mode)||effort&&!['minimal','low','medium','high','xhigh','max'].includes(effort)||budget!=null&&(!Number.isSafeInteger(budget)||budget<0))throw Error('请检查思考模式、强度与预算')
+  p.thinking={format,mode,effort,budget}
+ }
  if(!p||typeof p!=='object'||Array.isArray(p))throw Error('模型参数无效')
  const specs=[
   ['retryDelay','重试间隔',0,3600,true],['frequencyPenalty','频率惩罚',-2,2,true],['presencePenalty','存在惩罚',-2,2,true],['max','最大输出',1],['retries','重试次数',0,3],['temperature','温度',0,undefined,true],
@@ -234,11 +257,31 @@ function profile(cfg,kind,root){
  const o=cfg.overrides?.[kind]||{}
  return {...fields,...Object.fromEntries(Object.entries(o).filter(([k])=>['max','stream','temperature','topP','topK','retries','model'].includes(k))),key:open(root,box)}
 }
+function snapshot(db,state,kind,start,end){
+ if(start>state.until[kind])return null
+ const target=db.prepare('SELECT id FROM batches WHERE kind=? AND lo=? AND hi=?').get(kind,start,end)
+ if(!target)return null
+ const result={id:target.id,until:state.until[kind]}
+ if(kind==='table'){
+  const later=db.prepare("SELECT kind,count(*) AS n FROM batches WHERE id>? AND kind IN ('table','manual','skip_table') GROUP BY kind").all(target.id)
+  result.removed=Object.fromEntries(later.map(x=>[x.kind,x.n]))
+ }
+ return result
+}
+function historical(db,state,row){
+ const prior=db.prepare("SELECT payload FROM batches WHERE id<? AND kind IN ('manual','table') ORDER BY id DESC LIMIT 1").get(row.id)
+ const snap=prior?decodeBatch(JSON.parse(prior.payload)):{tree:empty(),meta:blankMeta()}
+ migratePlots(snap.tree)
+ return {...state,table:snap.tree,meta:snap.meta}
+}
 function list(db,history=false){
  const first=db.get('nativeFloors',false)?0:1
  const state={first,rows:[],batches:[],covered:[],table:empty(),until:{small:first-1,table:first-1},dictionary:[],meta:blankMeta(),versions:[]}
  const stories=new Map()
- for(const row of db.prepare('SELECT * FROM batches ORDER BY id').iterate()){
+ // Only the newest table snapshot is needed on routine reads.
+ const query=history?'SELECT * FROM batches ORDER BY id':"SELECT * FROM batches WHERE kind NOT IN ('table','manual') OR id=(SELECT MAX(id) FROM batches WHERE kind IN ('table','manual')) ORDER BY id"
+ if(!history)state.until.table=db.prepare("SELECT MAX(hi) AS hi FROM batches WHERE kind='table'").get().hi??first-1
+ for(const row of db.prepare(query).iterate()){
   const data=JSON.parse(row.payload),kind=row.kind
   if(kind==='table'||kind==='manual'){
    const snap=decodeBatch(data)
@@ -468,10 +511,13 @@ function checkedTable(before,value,locks,manual=false){
 export function commit(db,job,text,cfg,edited){
  const {kind,start,end,revision}=job
  const parsed=parse(text,kind)
- const state=list(db)
+ const live=list(db)
+ const previous=job.replace?snapshot(db,live,kind,start,end):null
+ if(job.replace&&job.replace.id!==previous?.id)throw Error('原批次已改变，请重新试跑')
+ const state=previous&&kind==='table'?historical(db,live,previous):live
  if(revision!==db.get('revision',0))throw Error('分支或进度已改变，未写入旧结果')
  if(job.redo)checkBatch(state,job)
- else if(!job.sandbox&&state.until[kind]!==start-1)throw Error('任务进度已改变，未写入旧结果')
+ else if(!job.sandbox&&!previous&&state.until[kind]!==start-1)throw Error('任务进度已改变，未写入旧结果')
  let data,meta
  // Opaque graph keys are independent of floors, order and batch size.
  const known=new Set(state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start).map(r=>r.id))
@@ -504,7 +550,7 @@ export function commit(db,job,text,cfg,edited){
   }
  }
  if(job.sandbox){
-  job.staged={...(meta?{archived:job.archived,locks:[...cfg.locks,...meta.locks],terms:meta.terms,previousTerms:state.meta.terms,pending:meta.pending}:{}),before:kind==='table'?state.table:null,after:data,writable:state.until[kind]===start-1}
+  job.staged={...(meta?{archived:job.archived,locks:[...cfg.locks,...meta.locks],terms:meta.terms,previousTerms:state.meta.terms,pending:meta.pending}:{}),before:kind==='table'?state.table:null,after:data,replace:previous,writable:!!previous||state.until[kind]===start-1}
   job.status='staged';job.output=text;job.error=''
   saveLog(db,job)
   return
@@ -518,7 +564,19 @@ export function commit(db,job,text,cfg,edited){
  }
  if(!data)throw Error('未知任务')
  db.tx(()=>{
-  db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(kind,start,end,JSON.stringify(meta?encodeBatch(data,meta):data))
+  let removed
+  if(previous){
+   if(kind!=='table')throw Error('请先核对重做的小总结')
+   const where="id>=? AND kind IN ('table','manual','skip_table')"
+   removed=db.prepare('SELECT * FROM batches WHERE '+where).all(previous.id)
+   db.prepare('DELETE FROM batches WHERE '+where).run(previous.id)
+  }
+  const added=db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(kind,start,end,JSON.stringify(meta?encodeBatch(data,meta):data)).lastInsertRowid
+  if(previous){
+   db.put('progressBackup',{removed,added})
+   db.put('adjustment',{kind,revision:revision+1,until:{...live.until,table:end}})
+   db.put('record',null);db.put('revision',revision+1)
+  }
   job.status='done';job.output=text;job.error=''
   saveLog(db,job)
  })
@@ -560,7 +618,7 @@ function redoInfo(db,state,revision){
  return meta?.revision===revision&&meta.smallUntil===state.until.small?meta:null
 }
 function finishRedo(db,b,state,revision){
- const job=current(db).find(j=>j.id===b.id)
+ const job=db.prepare('SELECT 1 FROM logs WHERE id=?').get(b.id)?oneLog(db,b.id):null
  if(b.action==='discardRedo'){
   if(job?.status!=='review')throw Error('找不到待确认的重做')
   job.status='discarded';delete job.review
@@ -630,16 +688,21 @@ function finishRedo(db,b,state,revision){
  return {ok:true}
 }
 
+function oneLog(db,id){
+ const entry=db.prepare('SELECT entry FROM logs WHERE id=?').get(id)
+ if(!entry)throw Error('找不到这次任务')
+ const job=JSON.parse(entry.entry)
+ if(job.status==='running'||job.status==='browser'&&Date.now()-job.at>1200000)job.status='interrupted'
+ return job
+}
 function saveLog(db,job){
+ if(job.status==='done')job.stage='已完成'
+ if(['staged','review'].includes(job.status))job.stage='待确认'
  db.prepare('INSERT OR REPLACE INTO logs VALUES(?,?,?)').run(job.id,job.at,JSON.stringify(job))
  db.exec('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY at DESC LIMIT 25)')
 }
 function current(db){
- return db.prepare('SELECT * FROM logs ORDER BY at DESC LIMIT 25').all().map(r=>{
-  const job=JSON.parse(r.entry)
-  if(job.status==='running')job.status='interrupted'
-  return job
- })
+ return db.prepare("SELECT id,at,entry ->> '$.kind' AS kind,entry ->> '$.redo' AS redo,entry ->> '$.sandbox' AS sandbox,entry ->> '$.start' AS start,entry ->> '$.end' AS end,entry ->> '$.status' AS status,entry ->> '$.error' AS error,entry ->> '$.model' AS model,entry ->> '$.ms' AS ms FROM logs ORDER BY at DESC LIMIT 25").all().map(j=>({...j,status:j.status==='running'||j.status==='browser'&&Date.now()-j.at>1200000?'interrupted':j.status}))
 }
 const ns=c=>hash([c.url,c.model,c.dimensions,c.queryPrefix,c.docPrefix])
 const vk=(c,r)=>hash([ns(c),vectorText(r)])
@@ -647,9 +710,9 @@ function vectorCache(db,c,rows){
  const read=db.prepare('SELECT v FROM vectors WHERE k=?'),vectors={}
  for(const r of rows){
   const b=read.get(vk(c,r))?.v
-  if(!b)continue
-  const f=new Float32Array(b.slice().buffer)
-  vectors[r.id]=[f.slice(0,f.length/2),f.slice(f.length/2)]
+  if(!b||!b.byteLength||b.byteLength%8)continue
+  const f=b.byteOffset%4===0?new Float32Array(b.buffer,b.byteOffset,b.byteLength/4):new Float32Array(b.slice().buffer)
+  vectors[r.id]=[f.subarray(0,f.length/2),f.subarray(f.length/2)]
  }
  return vectors
 }
@@ -744,8 +807,10 @@ async function build(path,c,mode='pending',attempt=0){
 }
 function progress(job,text){
  job.output=text
- if(!job.first)job.first=Date.now()-job.at
- if(text.includes('</Thing>')||text.includes('</Operations>')){
+ if(text&&job.first==null)job.first=Date.now()-job.at
+ const end=Math.max(text.lastIndexOf('</Thing>'),text.lastIndexOf('</Operations>'))
+ if(end>=0&&end!==job.previewEnd){
+  job.previewEnd=end
   try{job.preview=parse(text.slice(0,text.lastIndexOf('>')+1),job.kind,true)}catch{}
  }
 }
@@ -806,7 +871,8 @@ function checkOptions(opts){
  if(opts.limit!=null&&(!Number.isInteger(opts.limit)||opts.limit>25)||opts.sim>1)throw Error('请检查评分范围与事件上限')
  if(opts.weights&&(typeof opts.weights!=='object'||Array.isArray(opts.weights)))throw Error('评分权重需要对象')
  if(opts.weights&&Object.keys(opts.weights).some(k=>!['E','D'].includes(k)))throw Error('仅支持事件和细节两组权重')
- for(const k of ['dual','graph','prf'])if(opts[k]!=null&&typeof opts[k]!=='boolean')throw Error('请检查召回开关')
+ if(opts.floor!=null&&(!Number.isInteger(opts.floor)||opts.floor<0||opts.floor>25))throw Error('保底需为 0–25 的整数')
+ for(const k of ['dual','graph','prf','common'])if(opts[k]!=null&&typeof opts[k]!=='boolean')throw Error('请检查召回开关')
  for(const w of Object.values(opts.weights||{})){
   if(!Array.isArray(w)||w.length!==4||w.some(x=>!Number.isFinite(x)||x<0)||!w.some(x=>x>0))throw Error('每组权重需填 4 个非负数，不能全为零')
  }
@@ -822,6 +888,7 @@ export async function rpc(root,b,admin){
   const raw=siteConfig(globalConfig(g),root),action=b.action==='syncNative'?'sync':b.action
   const scopes=userScope(g,b.scope,b.chat)
   const cfg=withPrefs(raw,scopes)
+  if(action==='common')return {dictionary,enabled:cfg.options.common!==false,items:lookup(b.term)}
   if(action==='savePrefs'){
    const i=b.level==='card'?0:1,id=i?b.chat:b.scope
    if(!id)throw Error('请打开聊天')
@@ -832,7 +899,9 @@ export async function rpc(root,b,admin){
   if(action==='models'){
    if(!admin)throw Error('仅管理员可管理外部站点')
    const site=siteInput(raw,b.site,root)
-   const models=await listModels({...savedSite({sites:[site]},{siteId:site.id,kind:site.kind},root),key:open(root,site.box)})
+   const catalog=new Map()
+   const models=await listModels({...savedSite({sites:[site]},{siteId:site.id,kind:site.kind},root),key:open(root,site.box)},catalog)
+   g.tx(()=>{for(const [model,n] of catalog)g.put(limitKey({...site,siteId:site.id,model}),n)})
    const existing=raw.sites.find(s=>s.id===site.id)
    if(existing&&!b.site.key&&!b.site.headers&&existing.url===site.url&&existing.kind===site.kind){
     const fresh=siteConfig(globalConfig(g),root),target=fresh.sites.find(s=>s.id===site.id)
@@ -922,7 +991,7 @@ export async function rpc(root,b,admin){
    ]
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
-  if(action==='config')return {ver,admin,capabilities:['v14','sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
+  if(action==='config')return {ver,admin,capabilities:['v15','v14','sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
    const {kind}=b
    if(kind&&!tasks.includes(kind))throw Error('无效任务')
@@ -1042,25 +1111,94 @@ export async function rpc(root,b,admin){
     }
     reconcile(db,b.hashes)
    })
-   if(b.alias)g.put('name:'+hash(b.alias),hash(b.chat))
+   if(b.alias){
+    const key='name:'+hash(b.alias),value=hash(b.chat)
+    if(g.get(key)!==value)g.put(key,value)
+   }
   }
   const revision=db.get('revision',0)
   if(b.revision!=null&&revision!==b.revision)throw Error('聊天已变化，请刷新面板')
   if(action==='archive')return db.get('archive',null)
-  if(action==='logs'){
-   return db.prepare("SELECT id,at,entry ->> '$.kind' AS kind,entry ->> '$.redo' AS redo,entry ->> '$.start' AS start,entry ->> '$.end' AS end,entry ->> '$.status' AS status,entry ->> '$.error' AS error,entry ->> '$.model' AS model,entry ->> '$.ms' AS ms FROM logs ORDER BY at DESC LIMIT 25").all().map(j=>({...j,status:j.status==='running'||j.status==='browser'&&Date.now()-j.at>1200000?'interrupted':j.status}))
+  if(action==='indexProgress')return {index:db.get('indexStatus','未配置或待构建'),busy:locks.has(path)}
+  if(action==='logs')return b.id?[oneLog(db,b.id)].map(({id,status,error,stage})=>({id,status,error,stage})):current(db)
+  if(action==='interruptJob'){
+   const j=oneLog(db,b.id)
+   if(j.status==='browser'){
+    releaseTask(root,j.id)
+    j.status='interrupted';j.stage='已中断';j.error='酒馆页面已刷新，保留已收到的正文，未自动重发。'
+    saveLog(db,j)
+   }
+   return {ok:true}
   }
   if(action==='clearLogs'){
    db.exec("DELETE FROM logs WHERE json_extract(entry,'$.status') NOT IN ('running','browser')")
    return {ok:true}
   }
   if(action==='log'){
-   const entry=db.prepare('SELECT entry FROM logs WHERE id=?').get(b.id)
-   if(!entry)throw Error('找不到这次任务')
-   const job=JSON.parse(entry.entry)
-   if(job.status==='running')job.status='interrupted'
-   if(job.status==='browser'&&Date.now()-job.at>1200000)job.status='interrupted'
-   return job
+   const j=oneLog(db,b.id)
+   if(b.brief&&j.status==='browser')return {id:j.id,at:j.at,kind:j.kind,stage:j.stage,first:j.first,chars:j.output.length,status:j.status,attempt:j.attempt,output:j.output.slice(-1200)}
+   return j
+  }
+  if(action==='retryJob'||action==='limitRetry'){
+   const old=oneLog(db,b.id)
+   const clamp=action==='limitRetry'
+   if(clamp?old.status!=='browser'||old.clamped:!['failed','interrupted'].includes(old.status))throw Error('当前任务不能重试')
+   const retryState=list(db)
+   if(!old.sequence||old.revision!==revision||old.baseHash!==hash([retryState.until,retryState.table,db.get('hashes')]))throw Error('聊天或进度已变化，请重新预览')
+   if(current(db).some(j=>j.id!==old.id&&j.kind===old.kind&&j.status==='browser'&&Date.now()-j.at<1200000))throw Error('同类任务正在运行')
+   const k=old.kind,profileId=b.profileId||old.connection
+   const c=profile({...cfg,assign:{...cfg.assign,[k]:profileId},overrides:{}},k,root)
+   if(!c||c.kind==='embed'||(!admin&&c.kind!=='st'))throw Error('原连接不可用，请重新选择')
+   if(!b.profileId){
+    if(hash([c.siteId,c.url,c.kind,c.body])!==old.routeHash)throw Error('站点或自定义参数已变化，请重新选择预设')
+    for(const key of Object.keys(safeParams(c)))delete c[key]
+    Object.assign(c,old.params,{max:old.params.requested})
+   }
+   if(!clamp)for(const name of ['max','temperature','thinking','topP','topK','stream','retries'])if(b.params?.[name]!=null)c[name]=b.params[name]
+   validateParams(c)
+   if(clamp){
+    if(!Number.isSafeInteger(b.max)||b.max<1||b.max>=old.params.max)throw Error('模型未明确给出更小的输出上限')
+    g.put(limitKey(c),b.max)
+   }
+   limits(c,g.get(limitKey(c)))
+   const job={...old,status:'browser',stage:'等待响应',params:safeParams(c),routeHash:hash([c.siteId,c.url,c.kind,c.body]),model:c.model,connection:profileId,clamped:clamp}
+   if(!clamp){
+    Object.assign(job,{id:randomUUID(),at:Date.now(),previous:old.id,output:'',preview:[],error:''})
+    for(const name of ['first','ms','attempt','http','reason','usage','originalOutput','previewEnd'])delete job[name]
+   }
+   releaseTask(root,old.id)
+   const route=transport(root,c,old.sequence,job.id)
+   saveLog(db,job)
+   return {id:job.id,messages:job.sequence,prompt:job.prompt,...route}
+  }
+  if(action==='repair'||action==='progress'||action==='fail'){
+   const log=oneLog(db,b.id)
+   if(b.fromProvider&&log.status!=='browser')throw Error('任务已结束')
+   if(action==='repair'&&!b.fromProvider&&log.status!=='browser'&&log.baseHash){
+    const latest=list(db)
+    if(log.baseHash!==hash([latest.until,latest.table,db.get('hashes')]))throw Error('记忆或进度有变化，请重新试跑')
+   }
+   report(log,b)
+   if(action==='progress'||action==='fail'){
+    if(log.status!=='browser')throw Error('任务已结束')
+    if(action==='fail'){releaseTask(root,b.id);log.status='failed';log.error=cleanError(b.error);log.stage='失败';if(typeof b.text==='string')log.output=b.text}
+    else progress(log,String(b.text))
+    saveLog(db,log);return {ok:true}
+   }
+   if(!tasks.includes(log.kind)||!['failed','browser','interrupted'].includes(log.status))throw Error('不可重复提交')
+   try{
+    releaseTask(root,b.id)
+    log.stage='解析校验'
+    log.output=String(b.text)
+    if(log.status==='browser'&&b.fromProvider)log.output=await cleanOutput(log,log.output)
+    commit(db,log,log.output,cfg)
+   }
+   catch(e){
+    log.stage='解析或校验失败';log.error=cleanError(e.message);log.status='failed'
+    saveLog(db,log);throw e
+   }
+   if(admin&&log.kind==='small'&&!log.redo&&!log.sandbox)void build(path,profile(cfg,'embedding',root))
+   return {ok:true}
   }
   const state=list(db,action==='data'||action==='restoreTable'),len=db.get('hashes',[]).length+state.first-1
   state.manual=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
@@ -1081,7 +1219,7 @@ export async function rpc(root,b,admin){
   }
   if(action==='lexicon'){
    const {vocab}=prepareLex(state.rows,'',state.manual,state.table,state.meta)
-   return {vocab,manual:manualTerms(state.manual),meta:state.meta,revision,globalLocks:cfg.locks}
+   return {dictionary,enabled:cfg.options.common!==false,vocab,manual:manualTerms(state.manual),meta:state.meta,revision,globalLocks:cfg.locks}
   }
   if(action==='vectorStatus'||action==='data'){
    const vectors=vectorInfo(db,path,admin?profile(cfg,'embedding',root):null,state.rows)
@@ -1131,35 +1269,17 @@ export async function rpc(root,b,admin){
    })
    return {ok:true}
   }
-  if(action==='repair'||action==='progress'||action==='fail'){
-   const log=current(db).find(x=>x.id===b.id)
-   if(!log)throw Error('找不到这次任务')
-   if(action==='progress'||action==='fail'){
-    if(log.status!=='browser')throw Error('任务已结束')
-    if(action==='fail'){releaseTask(root,b.id);log.status='failed';log.error=String(b.error||'酒馆连接调用失败，请检查连接配置与模型输出').slice(0,300)}
-    else progress(log,String(b.text))
-    saveLog(db,log);return {ok:true}
-   }
-   if(!tasks.includes(log.kind)||!['failed','browser','interrupted'].includes(log.status))throw Error('不可重复提交')
-   try{
-    releaseTask(root,b.id)
-    log.usage=b.usage;log.attempt=b.attempt;log.ms=Date.now()-log.at
-    log.output=String(b.text)
-    if(log.status==='browser'&&b.fromProvider)log.output=await cleanOutput(log,log.output)
-    commit(db,log,log.output,cfg)
-   }
-   catch(e){
-    log.error=e.message;log.status='failed'
-    saveLog(db,log);throw e
-   }
-   if(admin&&log.kind==='small'&&!log.redo&&!log.sandbox)void build(path,profile(cfg,'embedding',root))
-   return {ok:true}
-  }
   if(action==='acceptTest'||action==='discardTest'){
-   const job=current(db).find(x=>x.id===b.id)
+   const job=oneLog(db,b.id)
    if(!job?.sandbox||job.status!=='staged')throw Error('试跑已失效')
    if(action==='discardTest'){db.prepare('DELETE FROM logs WHERE id=?').run(job.id);return {ok:true}}
    if(job.baseHash!==hash([state.until,state.table,db.get('hashes')]))throw Error('试跑后聊天或进度有变化，请重新试跑')
+   if(job.revision!==revision||!job.staged.writable)throw Error('试跑范围未衔接进度或仅部分重叠，请重新选择完整批次')
+   if(current(db).some(x=>x.status==='browser'&&Date.now()-x.at<1200000))throw Error('请等待正在执行的任务完成')
+   if(job.replace){
+    if(b.confirmReplace!==job.replace.id)throw Error('请再次确认覆盖原批次')
+    if(job.kind==='small'){job.redo=true;job.smallUntil=state.until.small}
+   }
    job.sandbox=false
    job.skipTerms=b.skipTerms===true
    delete job.staged
@@ -1170,8 +1290,8 @@ export async function rpc(root,b,admin){
     job.edited=true
    }
    commit(db,job,job.kind==='small'?b.edited??job.output:job.output,cfg,b.edited)
-   if(admin&&job.kind==='small')void build(path,profile(cfg,'embedding',root))
-   return {ok:true}
+   if(admin&&job.kind==='small'&&!job.redo)void build(path,profile(cfg,'embedding',root))
+   return {ok:true,review:!!job.redo}
   }
   if(runnable){
    const k=b.kind
@@ -1180,6 +1300,7 @@ export async function rpc(root,b,admin){
    const chosen=b.profileId?{...cfg,assign:{...cfg.assign,[k]:b.profileId},overrides:{}}:cfg
    const c=profile(chosen,k,root)
    if(!c||c.kind==='embed'||(!admin&&c.kind!=='st'))throw Error('请先绑定相应的生成模型')
+   limits(c,g.get(limitKey(c)))
    const redo=b.redo!=null
    const start=(redo||sandbox)&&b.start!=null?b.start:state.until[k]+1,end=b.end
    if(sandbox&&redo)throw Error('试跑与重做不能同时进行')
@@ -1232,19 +1353,21 @@ export async function rpc(root,b,admin){
    const id=b.planId||cfg.plans[k]
    if(id)plans.active[k]=id
    const plan=getPlan(plans,k)
-   const {sequence,prompt,after}=await promptFor(k,cfg,state,start,end,input,rows,plan,jobRules.localBindings.rawOpening??jobRules.bindings.rawOpening??true)
+   const replace=sandbox?snapshot(db,state,k,start,end):null
+   const before=replace&&k==='table'?historical(db,state,replace):state
+   const {sequence,prompt,after}=await promptFor(k,cfg,before,start,end,input,rows,plan,jobRules.localBindings.rawOpening??jobRules.bindings.rawOpening??true)
    if(revision!==db.get('revision',0)||list(db).until[k]!==state.until[k]||hash(readRules())!==rulesVersion)throw Error('记忆或规则有变动，请刷新再试')
    if(action==='preview'){
-    const body=c.kind==='st'?{messages:sequence,max_tokens:c.max||4096,stream:c.stream!==false,...sampling(c)}:request(c,sequence).body
+    const body=c.kind==='st'?{messages:sequence,max_tokens:c.max,stream:c.stream!==false,...sampling(c),...thinking(c)}:request(c,sequence).body
     const filtered=JSON.parse(JSON.stringify(body,(key,v)=>/api.?key|token$|secret|auth|password|cookie/i.test(key)?'***':v))
-    return {body:filtered,model:c.model,plan:plan.name,prompt,included:included||input.map(x=>x.floor),before:input.reduce((n,x)=>n+x.text.length,0),after}
+    return {body:filtered,params:safeParams(c),replace,model:c.model,plan:plan.name,prompt,included:included||input.map(x=>x.floor),before:input.reduce((n,x)=>n+x.text.length,0),after}
    }
    const raced=checkStart()
    if(raced)return raced
-   const job={...(sandbox?{sandbox:true,options:{profileId:b.profileId,planId:b.planId,ruleId:b.ruleId},baseHash:hash([state.until,state.table,db.get('hashes')])}:{}),planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:'browser',prompt,outputRules:applicable(rows,'output')}
-   const transport=c.kind==='st'?{profile:c.model,max:c.max,stream:c.stream,sampling:sampling(c),retries:c.retries,retryDelay:c.retryDelay}:{native:nativeTask(root,c,sequence,job.id)}
+   const job={...(sandbox?{sandbox:true,replace,options:{profileId:b.profileId,planId:b.planId,ruleId:b.ruleId}}:{}),baseHash:hash([state.until,state.table,db.get('hashes')]),connection:chosen.assign[k],params:safeParams(c),routeHash:hash([c.siteId,c.url,c.kind,c.body]),sequence,stage:'等待响应',planName:plan.name,included,...(redo?{redo:b.redo,smallUntil:state.until.small}:{}),id:randomUUID(),at:Date.now(),kind:k,model:c.model,revision,start,end,output:'',preview:[],status:'browser',prompt,outputRules:applicable(rows,'output')}
+   const route=transport(root,c,sequence,job.id)
    saveLog(db,job)
-   return {id:job.id,prompt:job.prompt,messages:sequence,...transport}
+   return {id:job.id,prompt:job.prompt,messages:sequence,...route}
   }
   const em=admin?profile(cfg,'embedding',root):null
   if(action==='build'){
@@ -1258,7 +1381,7 @@ export async function rpc(root,b,admin){
    }
    void build(path,em,mode);return {ok:true}
   }
-  const saved=db.get('record')
+  const saved=['record','trial'].includes(action)?db.get('record'):null
   if(action==='record')return saved?.result||null
   if(action==='recall'||action==='trial'||action==='manualRecall'){
    const started=Date.now(),manual=action==='manualRecall'
@@ -1270,7 +1393,7 @@ export async function rpc(root,b,admin){
    if(typeof query!=='string')throw Error('暂无召回记录')
    if(!trial&&!query.trim())return {yaml:'',table:yaml(state.table),until:state.until,covered:state.covered}
    const dict=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
-   const identity=hash([state.rows,dict,state.meta.terms,state.meta.tuning,state.table,em&&ns(em)])
+   const identity=hash([ver,state.rows,dict,state.meta.terms,state.meta.tuning,state.table,em&&ns(em)])
    if(trial&&identity!==source.identity)throw Error('记忆库、模型或词典已变化，请重新查询')
    let qv=trial?source.qv:null,warning=trial?source.warning||'':''
    let vectors=em?vectorCache(db,em,state.rows):{}
@@ -1282,14 +1405,18 @@ export async function rpc(root,b,admin){
    delete opts.budget
    checkOptions(opts)
    const lex=prepareLex(state.rows,query,dict,state.table,state.meta)
-   let fv=trial?source.fv:null
+   let fv=trial?source.fv:null,sv=trial?source.sv||[]:[]
+   const embedStart=Date.now()
    if(!trial&&count){
     const inputs=[lex.q]
     if(lex.focus&&opts.dual!==false)inputs.push(lex.focus)
     const send=items=>embed({...em,signal:AbortSignal.timeout(10000)},items.map(x=>(em.queryPrefix||'')+x))
-    try{[qv,fv]=await send(inputs)}
+    try{
+     const results=await send([...inputs,...lex.parts])
+     qv=results[0];fv=inputs.length===2?results[1]:null;sv=results.slice(inputs.length)
+    }
     catch{
-     if(inputs.length===2)try{[qv]=await send([query]);warning='双查询不可用，已回退单查询'}catch{}
+     if(inputs.length+lex.parts.length>1)try{[qv]=await send([lex.q]);warning='多查询不可用，已回退单查询'}catch{}
      if(!qv)warning='向量服务失败，本轮使用关键词和结构化检索'
     }
    }
@@ -1299,22 +1426,25 @@ export async function rpc(root,b,admin){
    if(revision!==db.get('revision',0))throw Error('聊天已改变')
    const statKey='stats:'+(em?ns(em):'off')
    const history=trial?source.history:db.get(statKey,{})
-   const r=recall({rows:state.rows,query,dict,vectors,qv,fv:opts.dual===false?null:fv,lex,opts,history})
+   const embedding=Date.now()-embedStart
+   const r=recall({rows:state.rows,query,dict,vectors,qv,sv,fv:opts.dual===false?null:fv,lex,opts,history})
    const bounds=new Map(state.batches.flatMap(b=>b.events.map(id=>[id,[b.start,b.end]])))
    for(const e of [...r.chosen,...r.skipped])if(e.item.batchSource)e.item.range=bounds.get(e.id)
+   r.times.查询向量=embedding
+   r.cached=trial;r.vector=!!qv;r.ms=Date.now()-started
    const result={...r,warning,at:Date.now(),table:yaml(state.table),until:state.until,opts}
    if(manual){
     if(!trial){
      manualCache.delete(path)
      if(manualCache.size>=32)manualCache.delete(manualCache.keys().next().value)
-     manualCache.set(path,{at:started,query,identity,version,qv,fv,history,warning})
+     manualCache.set(path,{at:started,query,identity,version,qv,fv,sv,history,warning})
     }
     const details=state.rows.filter(x=>x.parent).length
     return {...r,warning,opts,ms:Date.now()-started,vector:!!qv,count,details,events:state.rows.length-details}
    }
    if(!trial)db.tx(()=>{
     db.put(statKey,r.stats)
-    db.put('record',{result,identity,query,qv,fv,history})
+    db.put('record',{result,identity,query,qv,fv,sv,history})
    })
    return trial?result:{yaml:r.yaml,table:result.table,warning,until:state.until,covered:state.covered}
   }

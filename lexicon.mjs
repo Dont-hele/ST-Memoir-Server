@@ -1,3 +1,4 @@
+import {splitQuery} from './language.mjs'
 // Each committed table batch carries its own hidden metadata. Never serialize it into a story macro.
 export const blankMeta=()=>({terms:{},pending:{},locks:[],archive:[],tuning:{}})
 const valid=s=>typeof s==='string'&&s.length>0&&s.length<=160&&s.trim()===s&&!/[|>\r\n]/.test(s)&&!(s in Object.prototype)&&!s.startsWith('__')
@@ -6,7 +7,7 @@ export function validateTerms(terms){
  if(!obj(terms))throw Error('请提供词典对象')
  for(const [k,v] of Object.entries(terms)){
   const parts=k.split('>')
-  if(parts.length!==({ALIAS:2,RELATION:3,SYNONYM:3})[parts[0]]||!parts.every(valid)||!valid(v))throw Error('请检查词条 '+k)
+  if(parts.length!==({ALIAS:2,RELATION:3,SYNONYM:3,ACTION:2,CONCEPT:2})[parts[0]]||!parts.every(valid)||!valid(v))throw Error('请检查词条 '+k)
  }
  return terms
 }
@@ -42,6 +43,7 @@ export function manualTerms(raw){
  const terms={}
  for(const line of raw.split(/\r?\n/)){
   const [op,a,b,c]=line.split('|').map(x=>x.trim())
+  if(['ACTION','CONCEPT'].includes(op)&&a&&b)terms[op+'>'+a]??=b
   if(op==='RELATION'&&a&&b&&c)terms['RELATION>'+a+'>'+b]??=c
   if(op==='ALIAS'||op==='SYNONYM'){
    const syn=op==='SYNONYM'
@@ -64,6 +66,7 @@ export function resolver(dict){
  const names=new Map(),roles=[]
  for(const [k,target] of Object.entries(dict)){
   const a=k.split('>'),name=a.at(-1)
+  if(['ACTION','CONCEPT'].includes(a[0]))continue
   if(a[0]==='RELATION'){roles.push([a[1],name,target]);continue}
   names.set(name,names.has(name)&&names.get(name)!==target?null:target)
  }
@@ -74,7 +77,11 @@ export function resolver(dict){
  return text=>String(text).split('\n').map(line=>{
   let s=pattern?line.replace(pattern,x=>names.get(x)):line
   const speaker=s.match(/^([^\s:：]{1,80})(?:[:：]|\s)/)?.[1]
-  for(const [who,title,name] of roles)if(who===speaker&&s.includes(title)&&!s.includes(name))s+=' '+name
+  const linked=new Map()
+  for(const [who,title,name] of roles)if((names.get(who)||who)===speaker&&s.includes(title)){
+   linked.set(title,linked.has(title)&&linked.get(title)!==name?null:name)
+  }
+  for(const name of linked.values())if(name&&!s.includes(name))s+=' '+name
   return s
  }).join('\n')
 }
@@ -112,12 +119,15 @@ export function vocabulary(rows,table={},tuning={},resolve=s=>s){
  for(const t of terms.values()){
   const ratio=t.count/(n||1),strength=Math.min(1,Math.max(0,(n-2)/4))
   t.ratio=ratio
-  t.weight=tuning[t.name]??+(1-strength*(t.kind==='人物'?.85:.55)*ratio**1.5).toFixed(3)
+  t.auto=+(1-strength*(t.kind==='人物'?.85:.55)*ratio**1.5).toFixed(3)
+  t.weight=tuning[t.name]??t.auto
  }
  return [...terms.values()].sort((a,b)=>b.count-a.count)
 }
 export function prepareLex(rows,query,dict='',table={},meta=blankMeta()){
- const terms={...meta.terms,...manualTerms(dict)},resolve=resolver(terms)
+ const manual=manualTerms(dict),explicit=new Set(Object.keys(manual).map(k=>k.split('>').slice(1).join('>')))
+ const story=Object.fromEntries(Object.entries(meta.terms).filter(([k])=>!explicit.has(k.split('>').slice(1).join('>'))))
+ const resolve=resolver({...story,...manual})
  const vocab=vocabulary(rows,table,meta.tuning,resolve),q=resolve(query)
  const people=vocab.filter(t=>t.kind==='人物'&&q.includes(t.name)).sort((a,b)=>b.name.length-a.name.length)
  let focus=q
@@ -126,5 +136,5 @@ export function prepareLex(rows,query,dict='',table={},meta=blankMeta()){
  const general=/人物关系|什么关系|经历过什么|发生过什么|所有往事|全部经历|完整经历|两人之间|是谁[？?]?$/u
  const core=focus.replace(/上次|以前|之前|后来|当时|一起|那个|时候|怎么|什么|为什么|究竟|他们|记得|是否|有没有|关于|知道|还记得|[的了是谁在和去与跟呢吗吧呀他她我你它曾又过都\s\p{P}\d]/gu,'')
  const specific=people.length>0&&core.length>=2&&!(general.test(focus)&&core.length<6)
- return {q,resolve,vocab,people,focus:specific?focus:'',core}
+ return {q,resolve,vocab,people,focus:specific?focus:'',core,parts:splitQuery(focus||q),layers:[['手写',manual],['故事',story]]}
 }

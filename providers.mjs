@@ -13,9 +13,39 @@ export function sampling(c,gemini=false){
  if(c.kind==='st'||gemini)for(const [k,v] of Object.entries({frequencyPenalty:c.frequencyPenalty,presencePenalty:c.presencePenalty}))if(Number.isFinite(v))result[gemini?k:k.replace('Penalty','_penalty')]=v
  return result
 }
+export function thinking(c){
+ const {format,mode,effort,budget}=c.thinking||{}
+ if(!format||format==='custom'||mode==='default'||!mode)return {}
+ const off=mode==='disabled'
+ if(format==='openai')return off||effort?{reasoning_effort:off?'none':effort}:{}
+ if(format==='deepseek')return {thinking:{type:mode},...(!off&&effort?{reasoning_effort:effort}:{})}
+ if(format==='anthropic'){
+  if(off)return {thinking:{type:'disabled'}}
+  if(!budget)return {thinking:{type:'adaptive'},...(effort?{output_config:{effort}}:{})}
+  if(budget<1024||budget>=c.max)throw Error('Claude 思考预算需至少 1024 且低于有效输出上限')
+  return {thinking:{type:'enabled',budget_tokens:budget}}
+ }
+ if(format==='gemini')return {generationConfig:{thinkingConfig:off?{thinkingBudget:0}:effort?{thinkingLevel:effort.toUpperCase()}:{thinkingBudget:budget??-1}}}
+ return {}
+}
+export function limits(c,known){
+ const user=c.body?.generationConfig?.maxOutputTokens??c.body?.max_completion_tokens??c.body?.max_tokens??c.max??65536
+ if(!Number.isSafeInteger(user)||user<=0)throw Error('最大输出需为正整数')
+ c.requested=user;c.max=known>0?Math.min(user,known):user
+ return c
+}
+function additions(c){
+ const visual=thinking(c),custom=c.body||{}
+ const out={...visual,...custom}
+ if(visual.generationConfig&&custom.generationConfig)out.generationConfig={...visual.generationConfig,...custom.generationConfig}
+ if(out.generationConfig?.maxOutputTokens!=null)out.generationConfig={...out.generationConfig,maxOutputTokens:c.max}
+ for(const k of ['max_tokens','max_completion_tokens'])if(out[k]!=null)out[k]=c.max
+ return out
+}
 export function request(c,prompt){
+ if(!c.requested)c=limits({...c})
  const gen=c.kind==='gemini',claude=c.kind==='anthropic',stream=c.stream!==false
- const config={max_tokens:c.max||4096,...sampling(c)}
+ const config={max_tokens:c.max||65536,...sampling(c)}
  const headers={'content-type':'application/json',...c.headers}
  const sequence=Array.isArray(prompt)?prompt:[{role:'user',content:prompt}]
  // Native Gemini and Anthropic keep instructions separate from dialogue.
@@ -36,7 +66,10 @@ export function request(c,prompt){
  }
  if(!gen)for(const [k,v] of Object.entries({frequency_penalty:c.frequencyPenalty,presence_penalty:c.presencePenalty}))if(Number.isFinite(v))body[k]=v
  if((gen&&('systemInstruction' in (c.body||{})||'system_instruction' in (c.body||{}))||claude&&'system' in (c.body||{}))&&system.length)throw Error('自定义请求体与方案重复设置了系统消息，请只保留一处')
- return {headers,path,body:{...body,...c.body}}
+ const plus=additions(c)
+ if(gen&&plus.generationConfig)plus.generationConfig={...body.generationConfig,...plus.generationConfig}
+ if(plus.max_completion_tokens!=null)delete body.max_tokens
+ return {headers,path,body:{...body,...plus}}
 }
 async function post(c,{headers,path,body}){
  const res=await fetch(base(c)+path,{method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal:c.signal})
@@ -97,7 +130,7 @@ export async function embed(c,inputs,allowPartial=false){
  return list
 }
 
-export async function listModels(c){
+export async function listModels(c,outputLimits=new Map()){
  const result=new Set(),seen=new Set()
  let cursor=''
  do{
@@ -121,7 +154,11 @@ export async function listModels(c){
    if(typeof id!=='string')continue
    id=id.trim()
    if(gen)id=id.replace(/^models\//,'')
-   if(id&&id.length<512&&!/[\x00-\x1f]/.test(id)&&(!c.key||id!==c.key))result.add(id)
+   if(id&&id.length<512&&!/[\x00-\x1f]/.test(id)&&(!c.key||id!==c.key)){
+    result.add(id)
+    const max=row?.outputTokenLimit??row?.max_output_tokens??row?.maxOutputTokens??row?.output_token_limit??row?.top_provider?.max_completion_tokens
+    if(Number.isSafeInteger(max)&&max>0)outputLimits.set(id,max)
+   }
   }
   cursor=gen?payload.nextPageToken:claude&&payload.has_more?payload.last_id:''
   if(!cursor||typeof cursor!=='string'||seen.has(cursor)||seen.size>=49)break
@@ -135,11 +172,12 @@ export async function listModels(c){
 // contains the chat payload and a handle, never a key or private header.
 const routes=new Map()
 export function nativeTask(root,c,messages,id){
+ if(!c.requested)c=limits({...c})
  const source={openai:'custom',gemini:'makersuite',anthropic:'claude'}[c.kind]
  if(!source)throw Error('不支持的生成协议')
  const url=base(c),ticket=randomUUID(),retries=c.retries??0
  const {body}=request(c,messages)
- const args={chat_completion_source:source,type:'quiet',model:c.model,messages,stream:c.stream!==false,max_tokens:c.max||4096,...sampling({...c,kind:'st'}),use_sysprompt:true}
+ const args={chat_completion_source:source,type:'quiet',model:c.model,messages,stream:c.stream!==false,max_tokens:c.max||65536,...sampling({...c,kind:'st'}),use_sysprompt:true}
  if(c.kind==='openai')Object.assign(args,body)
  const timer=setTimeout(()=>routes.delete(ticket),1200000)
  timer.unref()
@@ -161,7 +199,12 @@ export function nativeBody(root,ticket,payload){
  for(const k of ['messages','temperature','top_p','top_k','frequency_penalty','presence_penalty','max_tokens','max_completion_tokens','tools','tool_choice','stop','seed','reasoning_effort','include_reasoning','json_schema','logit_bias','verbosity']){
   if(Object.hasOwn(payload,k))b[k]=payload[k]
  }
- const extras={...c.body}
+ const extras=additions(c)
+ if(c.kind==='gemini'&&extras.generationConfig?.thinkingConfig){
+  const field=extras.generationConfig.thinkingConfig.thinkingLevel?'thinkingBudget':'thinkingLevel'
+  b.additional_parameters={exclude_body:JSON.stringify(['generationConfig.thinkingConfig.'+field])}
+ }
+ if(extras.max_completion_tokens!=null)b.custom_exclude_body='["max_tokens"]'
  if(c.kind==='openai'){
   for(const k of ['tools','tool_choice','messages','model','stream'])delete extras[k]
   for(const k of ['parallel_tool_calls','response_format','stream_options'])if(Object.hasOwn(payload,k))extras[k]=payload[k]
@@ -174,7 +217,7 @@ export function nativeBody(root,ticket,payload){
  }else{
   b.reverse_proxy=c.kind==='gemini'?url.replace(/\/v1(?:beta)?$/,''):url
   b.proxy_password=c.kind==='gemini'?encodeURIComponent(c.key):c.key
-  b.additional_parameters={include_headers:JSON.stringify(c.headers||{}),include_body:JSON.stringify(extras)}
+  b.additional_parameters={...b.additional_parameters,include_headers:JSON.stringify(c.headers||{}),include_body:JSON.stringify(extras)}
  }
  return b
 }
