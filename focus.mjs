@@ -4,7 +4,7 @@ const segmenter=new Intl.Segmenter('zh',{granularity:'word'})
 export const stop=/^(作为|那件|事情|后来|最后|怎么|什么|愿意|一起|两个|如何|那条|当年|曾经|多年|帮他|当时|发生|那个|还是|为何|究竟|最大|他们|这个|然后|时候|他的|她的|其中|当初|之前|之后|以前|以后|出来|给他|自己|谁先|到底|是否|了他|我们|你们|这里|那里|一点|只是|这样|那么|已经|记得|想起|告诉|请问|的话|一件|那个时候|一下|上次|没有|突然|忽然|几乎|轻轻|缓缓|默默|同时|原来|需要|哪些|非常|一个|曾在|曾有|看着|望着|抬头|叹气|片刻|许久|沉默|一声|什么样|什么样的|回答|问题|请用|请按|请以|格式|字数)$/
 const fillerWords=/(?:[的了是在和与把将他她你我就为对有从于吗呢很又这那要还到一只个地得过曾]|什么|怎么|如何|之后|以后|以前|当时|请问|一个|一件|记得|出来|时候|已经|没有|当初|轻轻|忽然|突然|沉默|片刻|许久|缓缓|看着|望着|叹息|一口气|叹|口气|抬头|笑|[\s\p{P}])/gu
 const empty=s=>!s.replace(fillerWords,'')
-const cues=/答应|约定|承诺|当初|曾经|想起|那年|上次|还记得|原话|为何|哪里|什么|[？?]/
+const cues=/回忆|想起|记起|记挂|回想|追忆|争执|争吵|答应|约定|承诺|当初|曾经|想起|那年|上次|还记得|原话|为何|哪里|什么|[？?]/
 const quote=/原话|原句|一字不差|怎么说|如何说|说过什么|台词|说的什么|逐字/
 const number=/多少|几[个年月日时点次天人岁斤两]|数[量字值]|价钱|尺寸|年龄|日期/
 const style=/(?:请|只要|仅需|务必|尽量|必须|不要|无需|记得|用|以|按|只|仅|回答|输出|回复|列出|写出|给出|提供|控制在|不超过|分点|简要|详细|简洁|直接|一句话|简短|中文|英文|原文|原话|使用|包含|解释|说明|分条|格式|字以内|字内|字|表格|列表|条|段|句|和|的|[\d一二三四五六七八九十百千\s]|markdown|json|yaml)/gi
@@ -44,7 +44,14 @@ function direction(q,names){
  const p=pair(q)
  return p?s=>{const v=pair(s);return v?.[0]===p[1]&&v[1]===p[0]?-16:v?.[0]===p[0]&&v[1]===p[1]?6:0}:null
 }
-export function analyse(lex,tokenize,index,clean,weight,extra){
+// Indirect intent needs at least two distinct supporting cues in one scene.
+// Keep these weaker than a literal match and out of the saved dictionary.
+const indirect=[
+ [/下马威|立威|威慑|震慑|恫吓/,/威风|轻蔑|屈服|求饶|惧怕|臣服|吓唬|胆寒/,/出手|动手|发难|伏击|突袭|威胁|亮出|拔出|喝令|拔刀|拍案/],
+ [/手下留情|保全|饶命|放过|留手/,/反噬|性命|心脉|要害|致命|脏腑/,/压制|护住|收敛|收回|避开|偏转|收手/],
+ [/误伤|伤及无辜|失手/,/不料|无意|失手|意外|没想到/,/创口|流血|伤口|鲜血|受伤/]
+]
+export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
  const {people,q,focus,table={}}=lex
  const text=question(focus||q),names=people.map(p=>p.name)
  let plain=question(q)
@@ -55,16 +62,39 @@ export function analyse(lex,tokenize,index,clean,weight,extra){
  const items=[...new Set([...tokenize(text),...seg])].filter(valid)
  const bg=core.match(/(?:从|在)?([^，。？！；\n]{2,32}?)(?:之后|以后|出来后|离开后|结束后|之时)/u)?.[1]
  const actions=new Set(extra.filter(x=>x.type==='ACTION').map(x=>clean(x.from)))
+ // Only discount an incidental clause when another clause has a clear cue.
+ // Repeated mentions can restore the neutral weight, even across dialogue.
+ const lines=core.split(/[，,。！？?!；;\n]+/).map(t=>t.trim()).filter(Boolean)
+ const casual=/随手|顺手|无意间|下意识|摸了摸|抚摸|摩挲|把玩|窗外|窗边|端着|捧着|望着|天色|纷纷扬扬/
+ const foreground=lines.some(t=>cues.test(t))
+ const context=new Map()
+ for(const t of lines){
+  const level=cues.test(t)?1.12:foreground&&casual.test(t)?.48:1
+  for(const w of new Set([...tokenize(t),...segments(t)])){
+   const prev=context.get(w)
+   context.set(w,prev==null?level:Math.max(1,level,prev))
+  }
+ }
+ const importance=w=>{
+  const background=bg?.includes(w)&&!lines.some(x=>x.includes(w)&&!x.includes(bg))
+  return Math.min(context.get(w)??1,background?.48:1.12)
+ }
  const quality=w=>{
   if(!valid(w))return index.get(w)?.kind==='人物'?1:.12
   const v=index.has(w)?1.28:actions.has(w)?1.2:seg.has(w)?1:.42
-  return v*(bg?.includes(w)?.48:1)
+  return v*importance(w)
  }
  const terms=items.sort((a,b)=>quality(b)-quality(a)).slice(0,96)
+ // A full entity and its overlapping bigrams supply a single lexical vote.
+ const independent=hits=>{
+  const taken=[]
+  for(const w of hits)if(!taken.some(k=>k.includes(w)||w.includes(k)))taken.push(w)
+  return taken
+ }
  const askQuote=quote.test(q),askNumber=number.test(q)
  const clauses=[...new Set(text.split(/[，,。！？?!；;\n]+/).map(t=>t.trim()).filter(Boolean))]
  const topics=clauses.slice(0,80).map(t=>{
-  const phrase=clean(t.trim()),keys=terms.filter(w=>phrase.includes(w)&&quality(w)>.48)
+  const phrase=clean(t.trim()),keys=independent(terms.filter(w=>phrase.includes(w)&&quality(w)>.48&&importance(w)>.6))
   // A short Chinese phrase can contain unknown verbs split into single glyphs.
   // Give it an additional vote only on an actual verbatim match.
   const exact=keys.length>0&&phrase.length>=4&&phrase.length<=16
@@ -73,6 +103,7 @@ export function analyse(lex,tokenize,index,clean,weight,extra){
  }).filter(x=>x.priority>=2&&x.keys.length).sort((a,b)=>b.priority-a.priority).slice(0,8)
  const attrs=attributes.filter(([rx])=>rx.test(text))
  const phases=stages.filter(([rx])=>rx.test(text))
+ const intents=common?indirect.filter(([rx])=>rx.test(text)):[]
  const transfer=direction(q,names)
  const historical=/回忆|想起|过去|从前|以前|曾经|当年|当时|当初|上次|那时|历史|原来|最初|之前|来龙去脉|往事|那年|昨夜|当晚|回想|当日/.test(q)
  const objects=Object.entries(table.物品||{}).filter(([name])=>q.includes(name))
@@ -87,6 +118,12 @@ export function analyse(lex,tokenize,index,clean,weight,extra){
    const alias=links.filter(x=>t.includes(x.from)).reduce((best,x)=>Math.max(best,x.factor),0)
    return Math.min(1,Math.max(alias,matches?.32+.68*matches/(keys.length+Number(!!phrase)):0))
   })
+  const clues=[]
+  for(const [cue,a,b] of intents){
+   const lines=content.split(/[。！？\n]/)
+   const scene=lines.map((s,i)=>s.slice(-100)+(lines[i+1]||'').slice(0,100)).find(s=>a.test(s)&&b.test(s))
+   if(scene)clues.push(text.match(cue)[0]+' · '+scene.match(a)[0]+'、'+scene.match(b)[0])
+  }
   const matched=attrs.filter(([,rx])=>rx.test(doc)),evidence=matched.length
   const stage=phases.reduce((s,[,ok,bad])=>s+(ok.test(content)?1:bad.test(content)?-1:0),0)
   const target=matched.some(a=>a===attributes[0]||a===attributes[1])&&evidence>=2
@@ -104,10 +141,15 @@ export function analyse(lex,tokenize,index,clean,weight,extra){
    if(note)break
   }
   if(note)adjustment-=16
+  const incidental=hits.length>0&&hits.every(w=>importance(w)<.65)&&!stage&&!evidence
   const background=!!bg&&hits.length>0&&hits.every(w=>bg.includes(w))&&!stage&&!evidence
-  if(background)adjustment-=9
+  if(background||incidental)adjustment-=9
   const priority=(/约定|承诺|答应|救命|背叛|和解|相认|决裂|结盟|结识|初遇|托付|恩情|认错/.test(doc)?8:0)+names.filter(n=>doc.includes(clean(n))).length*3
-  return {support,adjustment,detailBonus,note,priority,represented:sparse&&known.size>0&&[...known].some(s=>s.includes(norm(content))),target:target||stage>0&&evidence>0}
+  return {support,clues,adjustment,detailBonus,note,priority,represented:sparse&&known.size>0&&[...known].some(s=>s.includes(norm(content))),target:target||stage>0&&evidence>0}
  }
- return {text,sparse,terms,quality,topics:topics.map(x=>x.t),inspect}
+ const exact=askQuote||askNumber||/[“「『"][^”」』"\n]{4,}[”」』"]/.test(text)
+ const entities=terms.filter(t=>index.has(t)&&importance(t)>.6)
+ const intent=exact?[.94,1,1,1.20]:entities.length?[.98,1.18,.96,1.1]:
+  /回忆|心中|后悔|依稀|隐约|模糊|觉得|难过|懊悔|过意不去|想起/.test(text)?[1.06,.92,1.16,.91]:[1,1,1,1]
+ return {text,sparse,terms,quality,importance,independent,intent,topics:topics.map(x=>x.t),inspect}
 }

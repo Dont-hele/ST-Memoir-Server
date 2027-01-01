@@ -73,24 +73,36 @@ export function resolver(dict){
  }
  // Shield canonical names from a shorter overlapping alias.
  for(const v of names.values())if(v&&!names.has(v))names.set(v,v)
- const pool=[...names.keys()].filter(n=>n&&names.get(n)).sort((a,b)=>b.length-a.length)
+ const titles=new Set(roles.map(x=>x[1]))
+ const pool=[...new Set([...names.keys(),...titles])].filter(Boolean).sort((a,b)=>b.length-a.length)
  const pattern=pool.length?new RegExp(pool.map(s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'gu'):null
- return text=>String(text).split('\n').map(line=>{
-  let s=pattern?line.replace(pattern,x=>names.get(x)):line
-  const speaker=s.match(/^([^\s:：]{1,80})(?:[:：]|\s)/)?.[1]
+ // Match a title only in its speaker's line. Reserve ambiguous spans so a
+ // shorter alias inside the title cannot silently resolve to another person.
+ return (text,project)=>String(text).split('\n').map(line=>{
+  if(!pattern)return line
+  const prefix=line.match(/^([^\s:：]{1,80})(?:[:：]|\s)/)?.[1]
   const linked=new Map()
-  for(const [who,title,name] of roles)if((names.get(who)||who)===speaker&&s.includes(title)){
-   linked.set(title,linked.has(title)&&linked.get(title)!==name?null:name)
+  if(prefix)for(const [who,title,name] of roles){
+   if((names.get(who)||who)!==(names.get(prefix)||prefix))continue
+   const target=names.get(name)||name
+   linked.set(title,linked.has(title)&&linked.get(title)!==target?null:target)
   }
-  for(const name of linked.values())if(name&&!s.includes(name))s+=' '+name
-  return s
+  return line.replace(pattern,x=>{
+   const canonical=(linked.has(x)?linked.get(x):names.get(x))||x
+   return typeof project==='function'?project(x,canonical):canonical
+  })
  }).join('\n')
 }
-export function vocabulary(rows,table={},tuning={},resolve=s=>s){
+export function vocabulary(rows,table={},tuning={},resolve=s=>s,definitions={}){
  const terms=new Map()
  function add(name,kind){
   if(!valid(name)||name.length>60||name.length<2)return
   if(!terms.has(name)||kind==='人物')terms.set(name,{name,kind,count:0})
+ }
+ for(const [key,value] of Object.entries(definitions)){
+  const [type,kind]=key.split('>')
+  if(type==='ALIAS'||type==='RELATION')add(value,'人物')
+  if(type==='SYNONYM')add(value,kind)
  }
  for(const kind of ['人物','物品','地点','势力','能力'])for(const k of Object.keys(table[kind]||{}))add(k,kind)
  for(const [k,v] of Object.entries(table.世界||{})){
@@ -128,8 +140,9 @@ export function vocabulary(rows,table={},tuning={},resolve=s=>s){
 export function prepareLex(rows,query,dict='',table={},meta=blankMeta()){
  const manual=manualTerms(dict),explicit=new Set(Object.keys(manual).map(k=>k.split('>').slice(1).join('>')))
  const story=Object.fromEntries(Object.entries(meta.terms).filter(([k])=>!explicit.has(k.split('>').slice(1).join('>'))))
- const resolve=resolver({...story,...manual})
- const vocab=vocabulary(rows,table,meta.tuning,resolve),q=resolve(query)
+ const definitions={...story,...manual}
+ const resolve=resolver(definitions)
+ const vocab=vocabulary(rows,table,meta.tuning,resolve,definitions),q=resolve(query)
  const people=vocab.filter(t=>t.kind==='人物'&&q.includes(t.name)).sort((a,b)=>b.name.length-a.name.length)
  let focus=q
  for(const t of people)focus=focus.replaceAll(t.name,' ')
@@ -137,5 +150,10 @@ export function prepareLex(rows,query,dict='',table={},meta=blankMeta()){
  const general=/人物关系|什么关系|经历过什么|发生过什么|所有往事|全部经历|完整经历|两人之间|是谁[？?]?$/u
  const core=focus.replace(/上次|以前|之前|后来|当时|一起|那个|时候|怎么|什么|为什么|究竟|他们|记得|是否|有没有|关于|知道|还记得|[的了是谁在和去与跟呢吗吧呀他她我你它曾又过都\s\p{P}\d]/gu,'')
  const specific=people.length>0&&core.length>=2&&!(general.test(focus)&&core.length<6)
- return {q,resolve,vocab,people,table,focus:specific?focus:'',core,parts:splitQuery(question(focus||q)),layers:[['手写',manual],['故事',story]]}
+ // Embeddings retain original wording, including object and location aliases.
+ const persons=new Set(people.map(t=>t.name))
+ let vectorFocus=resolve(query,(raw,canonical)=>persons.has(canonical)?' ':raw)
+ for(const t of people)vectorFocus=vectorFocus.replaceAll(t.name,' ')
+ vectorFocus=vectorFocus.replace(/^\s*[:：]\s*/gm,'').replace(/ +/g,' ').trim()
+ return {q,resolve,vocab,people,table,vectorFocus:specific?vectorFocus:'',focus:specific?focus:'',core,parts:splitQuery(question(focus||q)),layers:[['手写',manual],['故事',story]]}
 }

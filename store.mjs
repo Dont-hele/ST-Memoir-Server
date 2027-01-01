@@ -9,7 +9,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.16'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.17'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -1409,15 +1409,15 @@ export async function rpc(root,b,admin){
    let fv=trial?source.fv:null
    const embedStart=Date.now()
    if(!trial&&count&&opts.limit!==0&&opts.tokenLimit!==0){
-    const inputs=[lex.q]
-    if(lex.focus&&opts.dual!==false)inputs.push(lex.focus)
+    const inputs=[query]
+    if(lex.focus&&opts.dual!==false)inputs.push(lex.vectorFocus)
     const send=items=>embed({...em,signal:AbortSignal.timeout(10000)},items.map(x=>(em.queryPrefix||'')+x))
     try{
      const results=await send(inputs)
      qv=results[0];fv=inputs.length===2?results[1]:null
     }
     catch{
-     if(inputs.length>1)try{[qv]=await send([lex.q]);warning='多查询不可用，已回退单查询'}catch{}
+     if(inputs.length>1)try{[qv]=await send([query]);warning='多查询不可用，已回退单查询'}catch{}
      if(!qv)warning='向量服务失败，本轮使用关键词和结构化检索'
     }
    }

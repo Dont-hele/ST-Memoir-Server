@@ -124,7 +124,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.16')
+ assert.equal(r.ver,'0.1.0-alpha.17')
 })
 
 import {createServer} from 'node:http'
@@ -217,10 +217,10 @@ test('manual edit, race protection, log clearing and recovery of invalidated rec
  assert.equal((await call('archive')).batches[0].payload[0].content,edit.content)
 })
 test('same source similarity penalty is lifted for complete retelling',()=>{
- const rows=['甲','乙'].map((x,i)=>({id:'E'+i,tags:[['地点','城堡']],content:'城堡晚宴'+x,floors:[1,2]}))
+ const rows=['。','！'].map((x,i)=>({id:'E'+i,tags:[['地点','城堡']],content:'城堡晚宴在露台中央的圆桌旁举行'+x,floors:[1,2]}))
  const vectors={E0:[[1,0],[1,0]],E1:[[1,0],[1,0]]}
  const run=query=>recall({rows,query,vectors,opts:{min:1}})
- assert.equal(run('城堡晚宴').chosen[1].deduction,25)
+ assert.equal(run('城堡晚宴').chosen[1].deduction,3)
  assert.equal(run('城堡晚宴的完整经过').chosen[1].deduction,0)
 })
 
@@ -1504,4 +1504,118 @@ test('Alpha 16 preview exposes ordered roles and cleaned messages, no task creat
  assert.deepEqual(result.cleaned.map(x=>x.floor),[1,2])
  assert.equal(result.cleaned.map(m=>m.text).join('').length,result.after)
  assert.equal((await call('status')).until.small,0)
+})
+
+test('Alpha 17 scores one canonical person per document, preserves raw wording and speaker scope',()=>{
+ const dict='ALIAS|陆青|阿青哥哥,阿青,青哥\nRELATION|沈禾|师兄|陆青\nSYNONYM|地点|南岸|南渡口'
+ const rows=scenes('阿青哥哥、阿青、青哥，送信。','陆青，送信。')
+ const lex=prepareLex(rows,'沈禾：师兄在南渡口看雨，忽然想起了当年的誓言。',dict)
+ assert.equal(lex.q,'沈禾：陆青在南岸看雨，忽然想起了当年的誓言。')
+ assert.equal(lex.vectorFocus,'在南渡口看雨，忽然想起了当年的誓言。')
+ assert.equal(lex.resolve('师兄\n林舟：师兄'),'师兄\n林舟：师兄')
+ const results=query=>recall({rows,dict,query,opts:{graph:false,prf:false,common:false}})
+ const a=results('陆青送信'),b=results('阿青哥哥、青哥、阿青送信')
+ const raw=e=>e.raw['正文 BM25'][0]
+ assert.equal(raw(a.chosen[0]),raw(a.chosen[1]))
+ assert.deepEqual(b.chosen.map(raw),a.chosen.map(raw))
+ assert.deepEqual(b.chosen[0].hits,a.chosen[0].hits)
+ assert.equal(b.chosen[0].evidence.filter(t=>t==='人物 陆青').length,1)
+})
+test('Alpha 17 ranks the full and stripped lists independently, including disjoint top 100',()=>{
+ const rows=scenes(...Array.from({length:204},(_,i)=>'灯影'+i))
+ const vectors=Object.fromEntries(rows.map(({id},i)=>[id,[null,i===0?[1,0,0]:i===203?[0,1,0]:i<102?[.9,0,.1]:[0,.9,.1]]]))
+ const query='沈禾曾为何离开故乡？'
+ const r=recall({rows,query,vectors,qv:[1,0,0],fv:[0,1,0],opts:{limit:2,graph:false,prf:false}})
+ assert.deepEqual(new Set(r.chosen.map(e=>e.id)),new Set(['E0','E203']))
+ const find=id=>r.chosen.find(e=>e.id===id).traces['正文向量']
+ assert.equal(find('E0').fullRank,1)
+ assert.equal(find('E203').focusRank,1)
+ assert.equal(find('E203').fullRank,undefined)
+})
+test('Alpha 17 soft threshold retains weak positives and attenuates them, with no zero padding',()=>{
+ const rows=scenes('围炉夜话','归舟')
+ const vectors={E0:[null,[.30,Math.sqrt(.91)]],E1:[null,[0,1]]}
+ const run=sim=>recall({rows,query:'往日',qv:[1,0],vectors,opts:{sim,prf:false}})
+ const e=run(.35).chosen[0]
+ assert.ok(e.base>0&&e.base<run(.25).chosen[0].base)
+ assert.ok(e.traces['正文向量'].attenuation<1)
+ assert.equal(run(.35).chosen.length,1)
+})
+test('Alpha 17 either semantic route can carry a paraphrase alone, disabled channels stay off',()=>{
+ const rows=scenes('反身避开要害','登船渡江')
+ for(const j of [0,1]){
+  const v=[null,null];v[j]=[1,0]
+  const vectors={E0:v,E1:[[0,1],[0,1]]}
+  const query='手下留情的缘故'
+  const run=weights=>recall({rows,query,vectors,qv:[1,0],opts:{common:false,floor:0,weights}})
+  const e=run().chosen[0]
+  assert.equal(e.id,'E0');assert.ok(e.semanticFloor>75)
+  assert.equal(run({E:[0,50,0,50]}).chosen.length,0)
+ }
+})
+test('Alpha 17 contextual ranking keeps the gesture as secondary evidence',()=>{
+ const rows=scenes('他整日把玩寒星剑。','与父亲争吵后便离开了家门。')
+ rows[0].tags.push(['物品','寒星剑'])
+ const r=recall({rows,query:'沈禾随手摸了摸寒星剑，忽然想起当年与父亲的争执。'})
+ assert.equal(r.chosen[0].id,'E1')
+ assert.ok(r.chosen[1].final>0)
+ for(const e of r.chosen)assert.ok(Math.abs(e.actual.reduce((a,b)=>a+b,0)-100)<1e-8)
+ assert.notDeepEqual(r.chosen[0].actual,r.effective.E)
+})
+test('Alpha 17 the local dictionary helps with indirect threats; attitude alone is insufficient',()=>{
+ const rows=scenes('他很轻蔑。随即骤然发难，把来人吓退。','他很轻蔑。','他在岸边垂钓。')
+ const query='见面就想给人一个下马威。'
+ const r=recall({rows,query})
+ assert.equal(r.chosen.length,1);assert.equal(r.chosen[0].id,'E0')
+ assert.equal(r.chosen[0].clues.length,1)
+ assert.equal(recall({rows,query,opts:{common:false}}).yaml,'')
+})
+test('Alpha 17 alias and real name keep both parts of a compound query in two slots',()=>{
+ const rows=scenes('守军在城门口突然发难。','阿青哥哥赶来扶住了我。','我承诺替他重修塔楼。')
+ const run=name=>recall({rows,dict:'ALIAS|陆青|阿青哥哥,阿青,青哥',query:'沈禾想起进城时遇到的伏击，又想起答应过'+name+'要替他做的事。',opts:{limit:2}}).chosen.map(x=>x.id)
+ assert.deepEqual(run('陆青'),run('阿青哥哥'))
+ assert.deepEqual(run('青哥').sort(),['E0','E2'])
+})
+test('Alpha 17 strongest detail leads, repeated support does not stack, inherited quotes cannot vote back',()=>{
+ const rows=scenes('庭前对坐。')
+ const run=()=>recall({rows,query:'约定，信物，口令，接头，暗号',opts:{graph:false,prf:false,detail:1}})
+ const add=content=>rows.push({parent:'E0',id:'D'+rows.length,tags:[],floors:[0],content})
+ add('苏堤口令')
+ const first=run().chosen[0]
+ assert.ok(first.proofScore>0)
+ add('苏堤口令')
+ // IDF changes with corpus size. Compare to the proof in this same run.
+ const repeated=run().chosen[0]
+ assert.equal(repeated.details.length,1)
+ assert.equal(repeated.proofScore,repeated.details[0].score)
+ assert.equal(repeated.detailGain,0)
+ add('银环信物');add('约定渡河');add('接头暗号')
+ const e=run().chosen[0]
+ assert.ok(e.combined>=first.combined)
+ assert.ok(e.detailGain>0&&e.detailGain<=4)
+ assert.ok(e.combined<=Math.max(...e.details.map(x=>x.score))+4.0001)
+ const literal=scenes('两人约定清晨出发。')
+ literal.push({parent:'E0',id:'D0',content:'“天亮才行。”',tags:[],floors:[0]})
+ const result=recall({rows:literal,query:'清晨出发的约定，原话怎么说？'})
+ assert.equal(result.chosen[0].detailGain,0)
+})
+test('Alpha 17 link points take effect before allocation and low scores report threshold even when full',()=>{
+ const rows=scenes('青石桥','西门','东门','后山')
+ rows[0].related=[['E2','延续']]
+ const vectors=Object.fromEntries([1,.61,.60,.20].map((x,i)=>['E'+i,[null,[x,Math.sqrt(1-x*x)]]]))
+ const run=graph=>recall({query:'赴约',rows,vectors,qv:[1,0],opts:{limit:2,graph,prf:false}})
+ assert.equal(run(false).chosen[1].id,'E1')
+ const r=run(true)
+ assert.equal(r.chosen[1].id,'E2')
+ assert.equal(r.skipped.find(e=>e.id==='E3').reason,'低于事件阈值')
+ for(const e of r.chosen)assert.equal(e.final,Math.min(100,e.combined-e.deduction+e.coverageBonus))
+})
+test('Alpha 17 exact duplicates across batches collapse without removing new facts or editing input',()=>{
+ const rows=scenes('约定重铸长刀。','约定重铸长刀。','次日终于重铸长刀。')
+ const before=structuredClone(rows)
+ const result=recall({rows,query:'重铸长刀'})
+ assert.equal(result.chosen.length,2)
+ assert.equal(result.skipped[0].reason,'内容重复')
+ assert.match(result.yaml,/次日终于/)
+ assert.deepEqual(rows,before)
 })
