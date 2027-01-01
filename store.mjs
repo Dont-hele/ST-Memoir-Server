@@ -1,3 +1,4 @@
+import {blankMeta,decodeBatch,encodeBatch,applyLex,checkMeta,manualTerms,relatedTerms,prepareLex} from './lexicon.mjs'
 import {queryOptions,prepareQuery,sourcePolicies,presetConfig,resolveRules,validateRules,applicable,transform,cleanInputs,cleanOutput} from './rules.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
@@ -7,7 +8,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.13'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.14'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -233,13 +234,21 @@ function profile(cfg,kind,root){
  const o=cfg.overrides?.[kind]||{}
  return {...fields,...Object.fromEntries(Object.entries(o).filter(([k])=>['max','stream','temperature','topP','topK','retries','model'].includes(k))),key:open(root,box)}
 }
-function list(db){
+function list(db,history=false){
  const first=db.get('nativeFloors',false)?0:1
- const state={first,rows:[],batches:[],covered:[],table:empty(),until:{small:first-1,table:first-1},dictionary:[]}
+ const state={first,rows:[],batches:[],covered:[],table:empty(),until:{small:first-1,table:first-1},dictionary:[],meta:blankMeta(),versions:[]}
  const stories=new Map()
  for(const row of db.prepare('SELECT * FROM batches ORDER BY id').iterate()){
   const data=JSON.parse(row.payload),kind=row.kind
-  if(kind==='table'||kind==='manual')state.table=data
+  if(kind==='table'||kind==='manual'){
+   const snap=decodeBatch(data)
+   if(history){
+    state.versions.unshift({at:snap.at||null,kind,hi:row.hi,tree:state.table,meta:state.meta})
+    if(state.versions.length>12)state.versions.pop()
+   }
+   state.table=snap.tree
+   state.meta=snap.meta
+  }
   else if(kind==='small'){
    state.batches.push({start:row.lo,end:row.hi,events:data.filter(r=>!r.parent).map(r=>r.id),details:data.filter(r=>r.parent).length})
    state.rows.push(...data)
@@ -432,22 +441,23 @@ async function promptFor(kind,cfg,state,start,end,messages,rows,plan,rawOpening)
  const prior=state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start)
  const input=await cleanInputs(rows,kind,messages||[],rawOpening)
  messages=input.map(({floor,name,text})=>({floor,name,text}))
- const sequence=renderPlan(plan,{start,end,messages,prior,table:state.table,locked:cfg.locks,extra:cfg.extra?.[kind]||''})
+ const sequence=renderPlan(plan,{start,end,messages,prior,table:state.table,dictionary:relatedTerms({...state.meta.terms,...manualTerms(state.manual||"")},messages),locked:[...cfg.locks,...state.meta.locks],extra:cfg.extra?.[kind]||''})
  const prompt=plan.messages?sequence.map(m=>'['+m.role+']\n'+m.content).join('\n\n'):sequence[0].content
  return {sequence,prompt,after:input.reduce((n,x)=>n+x.text.length,0)}
 }
-function checkedTable(before,value,locks){
+function checkedTable(before,value,locks,manual=false){
  const record=x=>x&&typeof x==='object'&&!Array.isArray(x)
  function walk(node,depth){
   if(depth>12||!record(node))throw Error('请核对表格层级')
   for(const [key,v] of Object.entries(node)){
    if(!key.trim()||key!==key.trim()||/[>\r\n]/.test(key)||key in Object.prototype||key.startsWith('__'))throw Error('表格字段无效')
-   if(!depth&&!Object.hasOwn(before,key))throw Error('请保留原表分类')
+   if(!depth&&key==='词典')throw Error('词典为保留路径')
+   if(!manual&&!depth&&!Object.hasOwn(before,key))throw Error('请保留原表分类')
    if(!depth||typeof v!=='string')walk(v,depth+1)
   }
  }
  walk(value,0)
- if(Object.keys(before).some(k=>!Object.hasOwn(value,k)))throw Error('请保留原表分类')
+ if(Object.keys(manual===2?{}:manual?Object.fromEntries(Object.entries(empty()).filter(([k])=>Object.hasOwn(before,k))):before).some(k=>!Object.hasOwn(value,k)))throw Error('请保留原表分类')
  migratePlots(value)
  for(const path of locks){
   const get=obj=>path.split('>').reduce((v,k)=>v&&Object.hasOwn(v,k)?v[k]:undefined,obj)
@@ -462,12 +472,23 @@ export function commit(db,job,text,cfg,edited){
  if(revision!==db.get('revision',0))throw Error('分支或进度已改变，未写入旧结果')
  if(job.redo)checkBatch(state,job)
  else if(!job.sandbox&&state.until[kind]!==start-1)throw Error('任务进度已改变，未写入旧结果')
- let data
+ let data,meta
  // Opaque graph keys are independent of floors, order and batch size.
  const known=new Set(state.rows.filter(r=>!r.parent&&r.floors.at(-1)<start).map(r=>r.id))
  const next=k=>k+randomBytes(10).toString('hex')
  if(kind==='table'){
-  data=edited===undefined?change(state.table,parsed.items.flat(),cfg.locks):checkedTable(state.table,edited,cfg.locks)
+  const locks=[...cfg.locks,...state.meta.locks]
+  job.archived=[]
+  const {m,rest}=applyLex(state.meta,parsed.items.flat(),locks,job.skipTerms)
+  meta=m
+  if(!parsed.items.flat().length)throw Error('无操作请返回 NOOP')
+  data=edited===undefined?change(state.table,rest.length?rest:[['NOOP']],locks):checkedTable(state.table,edited,locks)
+  if(edited===undefined&&Object.hasOwn(data,'词典'))throw Error('词典不能写入常驻表格')
+  for(const [action,key] of rest)if(action==='ARCHIVE'&&key){
+   const p=plotPath(key).split('>').map(x=>x.trim()),read=t=>p.reduce((o,k)=>o?.[k],t)
+   if(read(state.table)!=null&&read(data)==null){job.archived.push(p);meta.archive.push({p,v:read(state.table),locks:[]})}
+  }
+  if(Object.keys(data).some(k=>!Object.hasOwn(state.table,k)))throw Error('禁止新增顶层分类，需在记忆库手动添加')
  }
  if(kind==='small'){
   data=[]
@@ -483,7 +504,7 @@ export function commit(db,job,text,cfg,edited){
   }
  }
  if(job.sandbox){
-  job.staged={before:kind==='table'?state.table:null,after:data,writable:state.until[kind]===start-1}
+  job.staged={...(meta?{archived:job.archived,locks:[...cfg.locks,...meta.locks],terms:meta.terms,previousTerms:state.meta.terms,pending:meta.pending}:{}),before:kind==='table'?state.table:null,after:data,writable:state.until[kind]===start-1}
   job.status='staged';job.output=text;job.error=''
   saveLog(db,job)
   return
@@ -497,7 +518,7 @@ export function commit(db,job,text,cfg,edited){
  }
  if(!data)throw Error('未知任务')
  db.tx(()=>{
-  db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(kind,start,end,JSON.stringify(data))
+  db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run(kind,start,end,JSON.stringify(meta?encodeBatch(data,meta):data))
   job.status='done';job.output=text;job.error=''
   saveLog(db,job)
  })
@@ -782,6 +803,10 @@ function health(db,state,cfg,rules,hidden,em){
 
 function checkOptions(opts){
  if(!opts||typeof opts!=='object'||Array.isArray(opts))throw Error('请填写评分配置对象')
+ if(opts.limit!=null&&(!Number.isInteger(opts.limit)||opts.limit>25)||opts.sim>1)throw Error('请检查评分范围与事件上限')
+ if(opts.weights&&(typeof opts.weights!=='object'||Array.isArray(opts.weights)))throw Error('评分权重需要对象')
+ if(opts.weights&&Object.keys(opts.weights).some(k=>!['E','D'].includes(k)))throw Error('仅支持事件和细节两组权重')
+ for(const k of ['dual','graph','prf'])if(opts[k]!=null&&typeof opts[k]!=='boolean')throw Error('请检查召回开关')
  for(const w of Object.values(opts.weights||{})){
   if(!Array.isArray(w)||w.length!==4||w.some(x=>!Number.isFinite(x)||x<0)||!w.some(x=>x>0))throw Error('每组权重需填 4 个非负数，不能全为零')
  }
@@ -897,7 +922,7 @@ export async function rpc(root,b,admin){
    ]
    return recall({rows,query:String(b.query||'银白莲花').slice(0,500),opts:{}})
   }
-  if(action==='config')return {ver,admin,capabilities:['sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
+  if(action==='config')return {ver,admin,capabilities:['v14','sites','nativeHide','batch','preview','health','scopes','manualRecall','nativeGeneration'],config:publicConfig(raw),scopes}
   if(action==='saveSchedule'){
    const {kind}=b
    if(kind&&!tasks.includes(kind))throw Error('无效任务')
@@ -1037,7 +1062,8 @@ export async function rpc(root,b,admin){
    if(job.status==='browser'&&Date.now()-job.at>1200000)job.status='interrupted'
    return job
   }
-  const state=list(db),len=db.get('hashes',[]).length+state.first-1
+  const state=list(db,action==='data'||action==='restoreTable'),len=db.get('hashes',[]).length+state.first-1
+  state.manual=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
   if(action==='health')return health(db,state,cfg,groups,b.owned,admin?profile(cfg,'embedding',root):null)
   if(['previewProgress','setProgress','undoProgress'].includes(action)){
    const kind=action==='undoProgress'?db.get('adjustment')?.kind:b.kind
@@ -1053,10 +1079,15 @@ export async function rpc(root,b,admin){
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))
    return result
   }
+  if(action==='lexicon'){
+   const {vocab}=prepareLex(state.rows,'',state.manual,state.table,state.meta)
+   return {vocab,manual:manualTerms(state.manual),meta:state.meta,revision,globalLocks:cfg.locks}
+  }
   if(action==='vectorStatus'||action==='data'){
    const vectors=vectorInfo(db,path,admin?profile(cfg,'embedding',root):null,state.rows)
    if(action==='vectorStatus')return vectors
-   return {...state,...summary,vectors,undoRedo:redoInfo(db,state,revision),localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
+   delete state.manual
+   return {...state,...summary,globalLocks:cfg.locks,vectors,undoRedo:redoInfo(db,state,revision),localDict:db.get('localDict',''),archived:!!db.prepare("SELECT 1 FROM kv WHERE k='archive'").get()}
   }
   if(action==='edit'){
    const original=state.rows.find(x=>x.id===b.id)
@@ -1080,11 +1111,22 @@ export async function rpc(root,b,admin){
    db.put('localDict',b.value)
    return {ok:true}
   }
-  if(action==='table'){
+  if(action==='table'||action==='restoreTable'){
+   let meta=state.meta
+   if(action==='restoreTable'){
+    const snap=state.versions[b.index]
+    if(!snap||b.revision!==revision)throw Error('快照已变化')
+    b.value=snap.tree;meta=snap.meta
+   }else if(b.meta){
+    if(b.revision!==revision||!b.previousMeta||hash(b.previousMeta)!==hash(state.meta))throw Error('词典或锁定已变化，请重新打开')
+    meta=checkMeta(b.meta)
+   }
    if(!b.value||typeof b.value!=='object'||Array.isArray(b.value))throw Error('请提供表格对象')
    if(hash(state.table)!==hash(b.previous))throw Error('表格已改变，请重新打开')
+   checkedTable(state.table,b.value,[],b.meta?true:2)
    db.tx(()=>{
-    db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run('manual',len,len,JSON.stringify(b.value))
+    db.prepare('INSERT INTO batches(kind,lo,hi,payload) VALUES(?,?,?,?)').run('manual',len,len,JSON.stringify(encodeBatch(b.value,meta)))
+    db.put('record',null)
     db.put('revision',revision+1)
    })
    return {ok:true}
@@ -1119,6 +1161,7 @@ export async function rpc(root,b,admin){
    if(action==='discardTest'){db.prepare('DELETE FROM logs WHERE id=?').run(job.id);return {ok:true}}
    if(job.baseHash!==hash([state.until,state.table,db.get('hashes')]))throw Error('试跑后聊天或进度有变化，请重新试跑')
    job.sandbox=false
+   job.skipTerms=b.skipTerms===true
    delete job.staged
    if(b.edited!==undefined){
     if(job.kind==='small'&&typeof b.edited!=='string')throw Error('请填写完整小总结')
@@ -1227,7 +1270,7 @@ export async function rpc(root,b,admin){
    if(typeof query!=='string')throw Error('暂无召回记录')
    if(!trial&&!query.trim())return {yaml:'',table:yaml(state.table),until:state.until,covered:state.covered}
    const dict=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
-   const identity=hash([state.rows,dict,em&&ns(em)])
+   const identity=hash([state.rows,dict,state.meta.terms,state.meta.tuning,state.table,em&&ns(em)])
    if(trial&&identity!==source.identity)throw Error('记忆库、模型或词典已变化，请重新查询')
    let qv=trial?source.qv:null,warning=trial?source.warning||'':''
    let vectors=em?vectorCache(db,em,state.rows):{}
@@ -1238,29 +1281,40 @@ export async function rpc(root,b,admin){
    const opts=manual||trial?{...cfg.options,...b.opts}:{...cfg.options}
    delete opts.budget
    checkOptions(opts)
+   const lex=prepareLex(state.rows,query,dict,state.table,state.meta)
+   let fv=trial?source.fv:null
    if(!trial&&count){
-    try{qv=(await embed({...em,signal:AbortSignal.timeout(10000)},[(em.queryPrefix||'')+query]))[0]}
-    catch{warning='向量服务失败，本轮使用关键词和结构化检索'}
+    const inputs=[lex.q]
+    if(lex.focus&&opts.dual!==false)inputs.push(lex.focus)
+    const send=items=>embed({...em,signal:AbortSignal.timeout(10000)},items.map(x=>(em.queryPrefix||'')+x))
+    try{[qv,fv]=await send(inputs)}
+    catch{
+     if(inputs.length===2)try{[qv]=await send([query]);warning='双查询不可用，已回退单查询'}catch{}
+     if(!qv)warning='向量服务失败，本轮使用关键词和结构化检索'
+    }
    }
+   if(trial&&qv&&lex.focus&&opts.dual!==false&&!fv)warning='无事件向量缓存，当前仅复用原始向量，可重新查询'
    if(!trial&&em&&state.rows.length&&!warning&&Object.keys(vectors).length<state.rows.length)warning='向量尚未齐全，可在概览重建缺失向量'
    if(!qv)vectors={}
    if(revision!==db.get('revision',0))throw Error('聊天已改变')
    const statKey='stats:'+(em?ns(em):'off')
    const history=trial?source.history:db.get(statKey,{})
-   const r=recall({rows:state.rows,query,dict,vectors,qv,opts,history})
+   const r=recall({rows:state.rows,query,dict,vectors,qv,fv:opts.dual===false?null:fv,lex,opts,history})
+   const bounds=new Map(state.batches.flatMap(b=>b.events.map(id=>[id,[b.start,b.end]])))
+   for(const e of [...r.chosen,...r.skipped])if(e.item.batchSource)e.item.range=bounds.get(e.id)
    const result={...r,warning,at:Date.now(),table:yaml(state.table),until:state.until,opts}
    if(manual){
     if(!trial){
      manualCache.delete(path)
      if(manualCache.size>=32)manualCache.delete(manualCache.keys().next().value)
-     manualCache.set(path,{at:started,query,identity,version,qv,history,warning})
+     manualCache.set(path,{at:started,query,identity,version,qv,fv,history,warning})
     }
     const details=state.rows.filter(x=>x.parent).length
     return {...r,warning,opts,ms:Date.now()-started,vector:!!qv,count,details,events:state.rows.length-details}
    }
    if(!trial)db.tx(()=>{
     db.put(statKey,r.stats)
-    db.put('record',{result,identity,query,qv,history})
+    db.put('record',{result,identity,query,qv,fv,history})
    })
    return trial?result:{yaml:r.yaml,table:result.table,warning,until:state.until,covered:state.covered}
   }

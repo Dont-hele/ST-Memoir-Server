@@ -122,7 +122,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.13')
+ assert.equal(r.ver,'0.1.0-alpha.14')
 })
 
 import {createServer} from 'node:http'
@@ -1186,7 +1186,66 @@ test('full tables never call embeddings and manual reranking reuses a cached vec
  assert.deepEqual(calls[1],['查 莲花'])
  await call('manualRecall',{replay:true,query:'莲花',opts:{min:20}})
  assert.equal(calls.length,2)
+ const query='小林的莲花在哪里'
+ const dual=await call('manualRecall',{query})
+ assert.equal(dual.dual,true)
+ assert.deepEqual(calls[2],['查 '+query,'查 的莲花在哪里'])
+ await call('manualRecall',{query,replay:true,opts:{min:48,dual:false}})
+ assert.equal(calls.length,3)
  assert.equal(await call('record'),null)
  await call('recall',{query:'小林'})
  assert.equal((await call('record')).stats[0].n,1)
+})
+
+test('dictionary follows table commits, conflict, lock, restore and never leaks into YAML',async t=>{
+ const call=makeState(t),write=await setup(call)
+ await write('table','<Operations>INSERT|人物>沈禾>身份|船长\nINSERT|词典>ALIAS>阿禾|沈禾</Operations>')
+ const a=await call('data'),k='ALIAS>阿禾'
+ assert.equal(a.meta.terms[k],'沈禾')
+ assert.doesNotMatch((await call('recall',{query:''})).table,/阿禾|ALIAS/)
+ const meta={...a.meta,locks:['人物>沈禾','词典>'+k]}
+ const edit={meta,revision:a.revision,previous:a.table,value:a.table,previousMeta:a.meta}
+ await call('table',edit)
+ await assert.rejects(call('table',edit),/已变化/)
+ await call('sync',{hashes:['1','2','3'],alias:'A'})
+ await write('table','<Operations>UPDATE|人物>沈禾>身份|水手\nUPDATE|词典>ALIAS>阿禾|陆青\nINSERT|词典>ALIAS>船老大|沈禾</Operations>',3)
+ const b=await call('data')
+ assert.equal(b.table.人物.沈禾.身份,'船长')
+ assert.equal(b.meta.terms[k],'沈禾')
+ assert.equal((await call('lexicon')).meta.terms['ALIAS>船老大'],'沈禾')
+ await call('restoreTable',{previous:b.table,index:0,revision:b.revision})
+ assert.deepEqual((await call('data')).meta,meta)
+})
+test('names are useful alone, never sufficient for an unrelated activity, paraphrase retains both events',()=>{
+ const tags=[['人物','陆青','主要'],['人物','沈禾','主要']]
+ const rows=['霜雪·照海被秋水震断','答应重新淬炼续接霜雪·照海','道歉认错','前往汤泉','登上台阶','准备夜宴'].map((content,i)=>({id:'E'+i,content,tags,floors:[i+1]}))
+ rows.push({id:'D1',content:'沈禾承诺“明日以青焰再铸霜雪·照海”',tags,parent:'E1',floors:[2]})
+ const vectors=Object.fromEntries(rows.map((r,i)=>[r.id,[[.5,.866],i<2||i===6?[1,0]:[0,1]]]))
+ const run=(query,qv,fv)=>recall({rows,query,qv,fv,vectors})
+ assert.equal(run('陆青沈禾').chosen.length,6)
+ assert.equal(run('陆青和沈禾在湖边比赛钓鱼，谁钓到了最大的鱼？',[.5,.866],[0,-1]).yaml,'')
+ const exact=run('霜雪·照海是怎么折断的？沈禾后来答应了什么？')
+ assert.equal(exact.chosen.length,2);assert.match(exact.yaml,/青焰/)
+ const para=run('他常年带在身边的武器为何损毁，谁愿意替他修复？',[1,0])
+ assert.equal(para.chosen.length,2)
+ assert.equal(recall({rows,query:'沈禾',opts:{limit:0}}).yaml,'')
+})
+
+test('staged dictionary can be skipped, unrelated aliases stay out of prompts, archive and terms share a snapshot',async t=>{
+ const call=makeState(t),run=await setup(call)
+ await run('table','<Operations>INSERT|事项>未了|接船\nINSERT|词典>ALIAS>阿禾|沈禾\nINSERT|词典>ALIAS>无关别名|其他人</Operations>')
+ await call('sync',{hashes:['1','2','3'],alias:'A'})
+ const req={kind:'table',sandbox:true,end:3,messages:[{floor:3,text:'阿禾提起旧事',speaker:'ai'}]}
+ const {prompt}=await call('preview',req)
+ assert.match(prompt,/ALIAS>阿禾/)
+ assert.doesNotMatch(prompt,/无关别名/)
+ const {id}=await call('start',req)
+ await call('repair',{id,text:'<Operations>ARCHIVE|事项>未了\nINSERT|词典>ALIAS>阿禾|另一人</Operations>'})
+ assert.equal((await call('log',{id})).staged.pending['ALIAS>阿禾'],'另一人')
+ assert.equal((await call('data')).table.事项.未了,'接船')
+ await call('acceptTest',{id,skipTerms:true})
+ const state=await call('data')
+ assert.equal(state.meta.archive[0].v,'接船')
+ assert.equal(state.meta.terms['ALIAS>阿禾'],'沈禾')
+ assert.deepEqual(state.meta.pending,{})
 })
