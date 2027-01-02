@@ -54,6 +54,9 @@ test('SQLite flow, independent jobs, trace, detail-only hit and offline replay',
  assert.equal(floor.chosen[0].fallback,true)
  const trial=await call('trial',{opts:{min:101,floor:0}})
  assert.equal(trial.chosen.length,0)
+ assert.equal(trial.standalone.length,1)
+ assert.match(trial.yaml,/银白莲花/)
+ assert.doesNotMatch(trial.yaml,/总结|小林把木盒/)
  assert.equal((await call('record')).yaml,r.yaml)
 })
 test('incomplete summary and invalid repair never advance summary',async t=>{
@@ -81,12 +84,13 @@ test('reject stale result after edit',async t=>{
  await call('sync',{hashes:['1','3']})
  await assert.rejects(call('repair',{id,text}))
 })
-test('25 slices total even with 30 details in the first event',()=>{
+test('Alpha 18 allows 25 summaries plus 30 details in the first event',()=>{
  const rows=Array.from({length:27},(_,i)=>({id:'E'+(i+1),content:'城堡晚宴 第'+i+'幕',tags:[['事件','城堡晚宴']],floors:[i+1]}))
  for(let n=0;n<30;n++)rows.push({id:'D'+n,content:'城堡晚宴服饰'+n,tags:[['事件','城堡晚宴']],parent:'E1'})
  const r=recall({rows,query:'城堡晚宴',opts:{min:1,detail:1}})
- assert.equal(r.chosen.reduce((n,c)=>n+1+c.details.length,0),25)
- assert.ok(r.chosen.find(e=>e.id==='E1').details.length<25)
+ assert.equal(r.chosen.length,25)
+ assert.equal(r.chosen.find(e=>e.id==='E1').details.length,30)
+ assert.equal(r.budget.tokens,estimate(r.yaml))
  assert.equal(recall({rows,query:'大海'}).chosen.length,0)
 })
 test('synonyms, support for real vectors and event traversal',()=>{
@@ -124,7 +128,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.17')
+ assert.equal(r.ver,'0.1.0-alpha.18')
 })
 
 import {createServer} from 'node:http'
@@ -1416,15 +1420,18 @@ import {estimate} from './select.mjs'
 import {prepareLex} from './lexicon.mjs'
 import {question} from './focus.mjs'
 const scenes=(...texts)=>texts.map((content,i)=>({id:'E'+i,content,tags:[['人物','陆青','主要'],['人物','沈禾','主要']],floors:[i]}))
-test('Alpha 16 budgets use the serialized YAML and count required parent plus detail',()=>{
+test('Alpha 18 budgets use serialized YAML and count the summary once',()=>{
  const rows=scenes('两人检查了船舱。')
  rows.push({id:'D0',parent:'E0',content:'“青色暗格”中有三颗{{珍珠}}。',tags:[],floors:[0]})
  const run=opts=>recall({rows,opts,query:'青色暗格'})
  const normal=run({})
- assert.deepEqual(normal.budget,{limit:25,slices:2,tokenLimit:4000,tokens:estimate(normal.yaml),peopleLimit:2})
+ assert.deepEqual(normal.budget,{limit:25,slices:1,tokenLimit:4000,tokens:estimate(normal.yaml),peopleLimit:2})
  assert.match(normal.yaml,/暗格/)
- assert.equal(run({limit:1}).yaml,'')
- assert.equal(run({tokenLimit:normal.budget.tokens-1}).yaml,'')
+ assert.equal(run({limit:1}).yaml,normal.yaml)
+ const short=run({tokenLimit:normal.budget.tokens-1})
+ assert.match(short.yaml,/暗格/)
+ assert.doesNotMatch(short.yaml,/总结/)
+ assert.equal(short.budget.tokens,estimate(short.yaml))
  assert.equal(run({tokenLimit:normal.budget.tokens}).yaml,normal.yaml)
  assert.equal(run({tokenLimit:0}).yaml,'')
 })
@@ -1489,7 +1496,7 @@ test('Alpha 16 literal quotes can ride a relevant parent only if both fit',()=>{
  rows.push({id:'D0',parent:'E0',content:'“天一亮我就来接你。”',tags:[],floors:[0]})
  const run=limit=>recall({rows,query:'清晨出发的约定，原话怎么说？',opts:{limit}})
  assert.match(run(2).yaml,/天一亮/)
- assert.doesNotMatch(run(1).yaml,/天一亮/)
+ assert.match(run(1).yaml,/天一亮/)
 })
 test('Alpha 16 preview exposes ordered roles and cleaned messages, no task created; settings round trip',async t=>{
  const call=makeState(t);await setup(call)
@@ -1549,7 +1556,7 @@ test('Alpha 17 either semantic route can carry a paraphrase alone, disabled chan
   const query='手下留情的缘故'
   const run=weights=>recall({rows,query,vectors,qv:[1,0],opts:{common:false,floor:0,weights}})
   const e=run().chosen[0]
-  assert.equal(e.id,'E0');assert.ok(e.semanticFloor>75)
+  assert.equal(e.id,'E0');assert.ok(e.semanticFloor>59&&e.semanticFloor<=65)
   assert.equal(run({E:[0,50,0,50]}).chosen.length,0)
  }
 })
@@ -1618,4 +1625,103 @@ test('Alpha 17 exact duplicates across batches collapse without removing new fac
  assert.equal(result.skipped[0].reason,'内容重复')
  assert.match(result.yaml,/次日终于/)
  assert.deepEqual(rows,before)
+})
+
+test('Alpha 18 groups standalone details by source, respects chronology and exact shared budget',()=>{
+ const rows=scenes('看守灯塔。','留宿山中。','抵达城门。')
+ for(let i=0;i<3;i++){
+  rows[i].tags.push(['时间','午后'],['地点','驿站'+i])
+  for(let j=0;j<4;j++)rows.push({id:'D'+i+j,parent:'E'+i,content:'青色暗格的信笺 '+i+j+' {{x}} 🏮',tags:[],floors:[i]})
+ }
+ const copy=structuredClone(rows)
+ const run=(tokenLimit,limit=1)=>recall({rows,query:'青色暗格',opts:{limit,tokenLimit}})
+ const r=run(4000)
+ assert.equal(r.budget.slices,1)
+ assert.equal(r.chosen.length,1)
+ assert.equal(r.standalone.length,2)
+ assert.equal(r.coverage,3)
+ assert.equal(r.yaml.match(/"总结"/g).length,1)
+ assert.equal(r.yaml.match(/"细节"/g).length,3)
+ assert.equal(r.yaml.match(/信笺/g).length,12)
+ assert.match(r.yaml,/驿站0[\s\S]*驿站1[\s\S]*驿站2/)
+ assert.equal(r.channels.filter(x=>x.reason==='独立入选').length,8)
+ for(const e of r.standalone){
+  assert.equal(e.out.总结,undefined)
+  assert.equal(e.out.时间,'午后')
+  assert.equal(e.details.length,4)
+  assert.ok(r.skipped.some(x=>x.id===e.id&&!x.out))
+ }
+ for(const n of [0,1,40,80,105,200,r.budget.tokens-1,r.budget.tokens]){
+  const v=run(n)
+  assert.equal(v.budget.tokens,estimate(v.yaml))
+  assert.ok(v.budget.tokens<=n)
+ }
+ assert.equal(run(r.budget.tokens).yaml,r.yaml)
+ assert.equal(run(4000,0).yaml,'')
+ assert.deepEqual(rows,copy)
+})
+test('Alpha 18 inherited quotes stay with their parent when the summary limit is full',()=>{
+ const rows=scenes('清晨出发的约定，城门汇合。','约定清晨出发，码头汇合。')
+ for(let i=0;i<2;i++)rows.push({id:'D'+i,parent:'E'+i,content:'“天亮了就来吧，等我。”',tags:[],floors:[i]})
+ const r=recall({rows,query:'清晨出发的约定，原话怎么说？',opts:{limit:1}})
+ assert.equal(r.standalone.length,0)
+ assert.equal(r.chosen[0].details.length,1)
+ assert.equal(r.yaml.match(/等我/g).length,1)
+ assert.equal(r.channels.filter(e=>e.reason==='需要所属正文').length,1)
+})
+test('Alpha 18 weak fragments never win alone, complete actions and registered aliases still work',()=>{
+ const rows=scenes('孩子爬起来了。','他笑了起来，想要更大的鱼。','他拿起车票。')
+ for(const query of ['陆青起来','陆青想要大的','阿青哥哥']){
+  const r=recall({rows,query})
+  assert.equal(r.yaml,'')
+  assert.ok(r.skipped.every(e=>!e.coverageBonus))
+  if(query==='阿青哥哥')assert.deepEqual(r.people,[])
+ }
+ assert.equal(recall({rows,query:'爬起来'}).chosen[0].id,'E0')
+ const r=recall({rows,query:'阿青哥哥爬起来了',dict:'ALIAS|陆青|阿青哥哥'})
+ assert.deepEqual(r.people,['陆青'])
+ assert.equal(r.chosen[0].id,'E0')
+})
+test('Alpha 18 repair, near misses and incidental injuries keep distinct meanings',()=>{
+ const rows=scenes('被人勒索财物。','用绳索勒住脖颈，被及时救下。','医治先前被勒伤的手。','拔出刀，随即震断。','看着断刃，答应明日重新淬炼续接。','工匠修好木门。')
+ const r=recall({rows,query:'陆青差点被勒死'})
+ assert.equal(r.chosen[0].id,'E1')
+ assert.doesNotMatch(r.yaml,/勒索/)
+ assert.equal(r.chosen[0].acts[0].to,'勒住')
+ assert.ok([...r.chosen,...r.skipped].find(x=>x.id==='E2').acts[0].secondary)
+ assert.deepEqual(recall({rows,query:'修刀'}).chosen.map(e=>e.id),['E4'])
+})
+test('Alpha 18 quotation evidence distinguishes a speaker, an addressee and unknown attribution',()=>{
+ const rows=scenes('河边闲谈。','山上闲谈。','门口闲谈。')
+ const lines=['沈禾向陆青认错：“我迟到了。”','陆青向沈禾认错：“我迟到了。”','低声认错：“我迟到了。”']
+ lines.forEach((content,i)=>rows.push({...rows[i],content,parent:'E'+i,id:'D'+i}))
+ const r=recall({rows,query:'陆青向沈禾道歉的原话是什么？',opts:{limit:1}})
+ const match=i=>r.channels.find(e=>e.id==='D'+i).quoteMatch
+ assert.equal(match(0).actor,-6);assert.equal(match(1).actor,6);assert.equal(match(2).actor,0)
+ assert.equal(match(1).kind,8)
+ assert.equal(r.chosen[0].id,'E1')
+})
+test('Alpha 18 physical hiding has one expansion vote, metaphorical hiding has none',()=>{
+ const rows=scenes('潜伏在屋顶，藏身在烟囱后，躲藏至深夜。','一行人出城。')
+ const run=query=>recall({rows,query,opts:{prf:false,graph:false}})
+ const top=run('藏在哪里').chosen[0]
+ assert.equal(top.related.length,1)
+ assert.ok(top.expansionGain<=4)
+ assert.ok(!run('藏在心里').extra.some(x=>x.to==='潜伏'))
+ assert.ok(run('藏在房梁上').extra.some(x=>x.to==='潜伏'))
+})
+test('Alpha 18 garment attributes prefer a local match over unrelated objects',()=>{
+ const rows=scenes('穿上外袍，拿起白色丝帕。','穿上月白蚕丝长袍。')
+ const r=recall({rows,query:'陆青穿了什么颜色和材质的衣服？'})
+ assert.equal(r.chosen[0].id,'E1')
+ assert.ok(r.chosen[0].attributePoints>r.chosen[1].attributePoints)
+})
+test('Alpha 18 suppresses an embedded detail only when its summary actually fits',()=>{
+ const rows=scenes('渡口暗格藏着银票。','渡口暗格藏着密信。')
+ for(let i=0;i<2;i++)rows.push({...rows[i],parent:'E'+i,id:'D'+i})
+ const r=recall({rows,query:'渡口暗格',opts:{limit:1}})
+ assert.equal(r.chosen[0].details.length,0)
+ assert.equal(r.standalone.length,1)
+ assert.equal(r.yaml.match(/渡口暗格/g).length,2)
+ assert.equal(r.channels.filter(x=>x.reason==='事件正文已包含').length,1)
 })

@@ -1,3 +1,4 @@
+import {weakTerm} from './evidence.mjs'
 // One hop only. Expanded words vote for a match but never replace saved text.
 import {gunzipSync} from 'node:zlib'
 import {compressed,synsets} from './cow.mjs'
@@ -41,6 +42,10 @@ export function expansions(q,layers,enabled){
  const out=[],seen=new Set(),blocked=new Set()
  function add(from,to,type,source,factor){
   if(out.length>=32||!to||to===from||seen.has(to)||q.includes(to))return
+  if(weakTerm(from)||weakTerm(to)||to.length<2||/^(人家|那年|那些|哪天|那里|的时候)$/.test(from))return
+  // A metaphorical use does not establish a physical location.
+  if(/^(隐藏|藏在|藏身|潜伏|埋伏|隐匿)$/.test(from)&&
+     q.split(from).slice(1).every(t=>/^(?:了|在|于|我|你|他|她|自己|的|内)*(?:内心|心里|心底|心头|心间|脑海|记忆|梦里|眼底|话里)/.test(t)))return
   seen.add(to);out.push({from,to,type,source,factor})
  }
  for(const [source,defs] of layers){
@@ -51,7 +56,7 @@ export function expansions(q,layers,enabled){
    const from=q.includes(name)?name:soft&&q.includes(value)?value:null
    if(!from||blocked.has(from))continue
    local.add(from)
-   if(soft)add(from,from===name?value:name,type,source,type==='ACTION'?.8:.62)
+   if(soft)add(from,from===name?value:name,type,source,type==='ACTION'?.6:.4)
   }
   for(const name of local)blocked.add(name)
  }

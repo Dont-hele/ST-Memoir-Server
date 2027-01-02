@@ -1,3 +1,4 @@
+import {weakTerm,titleFragments,actionMatches,quoteMatcher,attributeMatcher} from './evidence.mjs'
 // Local query evidence. Keep named entities intact and let overlapping bigrams
 // back up the segmenter for fictional terms unknown to ICU.
 const segmenter=new Intl.Segmenter('zh',{granularity:'word'})
@@ -61,6 +62,8 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
  const valid=w=>w.length>1&&!stop.test(w)&&!empty(w)&&index.get(w)?.kind!=='人物'&&weight(w)>0&&!names.some(n=>n.includes(w))
  const items=[...new Set([...tokenize(text),...seg])].filter(valid)
  const bg=core.match(/(?:从|在)?([^，。？！；\n]{2,32}?)(?:之后|以后|出来后|离开后|结束后|之时)/u)?.[1]
+ const titles=titleFragments(core)
+ const weak=w=>index.get(w)?.kind!=='人物'&&(weakTerm(w)||titles.has(w))
  const actions=new Set(extra.filter(x=>x.type==='ACTION').map(x=>clean(x.from)))
  // Only discount an incidental clause when another clause has a clear cue.
  // Repeated mentions can restore the neutral weight, even across dialogue.
@@ -81,16 +84,25 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
  }
  const quality=w=>{
   if(!valid(w))return index.get(w)?.kind==='人物'?1:.12
-  const v=index.has(w)?1.28:actions.has(w)?1.2:seg.has(w)?1:.42
+  if(weak(w))return .05
+  const v=index.has(w)?1.28:actions.has(w)?1:seg.has(w)?1:.4
   return v*importance(w)
  }
  const terms=items.sort((a,b)=>quality(b)-quality(a)).slice(0,96)
- // A full entity and its overlapping bigrams supply a single lexical vote.
+ // Never count overlapping pieces of the same mention twice.
+ const positions=new Map(terms.map(w=>[w,core.indexOf(w)]))
+ const overlaps=(w,t)=>{
+  const i=positions.get(w)??core.indexOf(w),j=positions.get(t)??core.indexOf(t)
+  return i>=0&&j>=0&&i<j+t.length&&j<i+w.length
+ }
  const independent=hits=>{
   const taken=[]
-  for(const w of hits)if(!taken.some(k=>k.includes(w)||w.includes(k)))taken.push(w)
+  for(const w of hits){
+   if(!taken.some(k=>overlaps(w,k)))taken.push(w)
+  }
   return taken
  }
+ const action=actionMatches(text)
  const askQuote=quote.test(q),askNumber=number.test(q)
  const clauses=[...new Set(text.split(/[，,。！？?!；;\n]+/).map(t=>t.trim()).filter(Boolean))]
  const topics=clauses.slice(0,80).map(t=>{
@@ -98,9 +110,10 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
   // A short Chinese phrase can contain unknown verbs split into single glyphs.
   // Give it an additional vote only on an actual verbatim match.
   const exact=keys.length>0&&phrase.length>=4&&phrase.length<=16
-  const signal=cues.test(t)||stages.some(([rx])=>rx.test(t))||keys.some(k=>index.has(k)||actions.has(k))
+  const signal=action(t).length>0||cues.test(t)||stages.some(([rx])=>rx.test(t))||keys.some(k=>index.has(k)||actions.has(k))
+  if((casual.test(t)||/^(?:忍不住)?笑|^如今倒好|^还记得.*见面/.test(t))&&!action(t).length)return {priority:0}
   return {t,keys,phrase:exact?phrase:'',priority:(signal?3:0)+Math.min(3,keys.length)+Number(exact)}
- }).filter(x=>x.priority>=2&&x.keys.length).sort((a,b)=>b.priority-a.priority).slice(0,8)
+ }).filter(x=>x.priority>=2&&(x.keys.length||action(x.t).length)).sort((a,b)=>b.priority-a.priority).slice(0,8)
  const attrs=attributes.filter(([rx])=>rx.test(text))
  const phases=stages.filter(([rx])=>rx.test(text))
  const intents=common?indirect.filter(([rx])=>rx.test(text)):[]
@@ -108,15 +121,24 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
  const historical=/回忆|想起|过去|从前|以前|曾经|当年|当时|当初|上次|那时|历史|原来|最初|之前|来龙去脉|往事|那年|昨夜|当晚|回想|当日/.test(q)
  const objects=Object.entries(table.物品||{}).filter(([name])=>q.includes(name))
  const known=new Set()
- const patternQuote=askQuote&&/承诺|约定|答应|应允/.test(q)
+ const matchQuote=quoteMatcher(q,[...new Set([...names,...lex.vocab.filter(x=>x.kind==='人物').map(x=>x.name)])],askQuote,askNumber)
+ const matchAttributes=attributeMatcher(attrs,attributes)
  const norm=s=>s.replace(/[\s\p{P}]/gu,'')
  if(sparse)for(const v of [...Object.values(table.事项||{}),...names.map(n=>table.人物?.[n]?.人际关系)])for(const line of Object.values(v||{}))if(typeof line==='string')known.add(norm(line))
- function inspect(content,doc,hits,links){
+ function inspect(content,doc,hits,links,detail){
+  const acts=action(content)
+  const actStrength=Math.max(0,...acts.map(a=>a.strength))
+  const speech=matchQuote(content,detail)
   const support=topics.map(({keys,t,phrase})=>{
    if(phrase&&doc.includes(phrase))return 1
    const matches=keys.filter(k=>hits.includes(k)).length
-   const alias=links.filter(x=>t.includes(x.from)).reduce((best,x)=>Math.max(best,x.factor),0)
-   return Math.min(1,Math.max(alias,matches?.32+.68*matches/(keys.length+Number(!!phrase)):0))
+   const origins=new Set(links.filter(x=>t.includes(x.from)&&!hits.includes(x.from)).map(x=>x.from))
+   const alias=origins.size>1?.64:origins.size?.34:0
+   const local=acts.filter(a=>t.includes(a.from)).reduce((best,a)=>Math.max(best,a.strength),0)
+   const stage=phases.filter(([rx])=>rx.test(t))
+   const aligned=stage.some(([,ok])=>ok.test(content))
+   const mismatch=!aligned&&stage.some(([,ok,bad])=>bad.test(content))
+   return (mismatch?.4:1)*Math.min(1,Math.max(aligned?.88:0,local,alias,matches?.32+.68*matches/(keys.length+Number(!!phrase)):0))
   })
   const clues=[]
   for(const [cue,a,b] of intents){
@@ -124,12 +146,12 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
    const scene=lines.map((s,i)=>s.slice(-100)+(lines[i+1]||'').slice(0,100)).find(s=>a.test(s)&&b.test(s))
    if(scene)clues.push(text.match(cue)[0]+' · '+scene.match(a)[0]+'、'+scene.match(b)[0])
   }
-  const matched=attrs.filter(([,rx])=>rx.test(doc)),evidence=matched.length
+  const {value:evidence,local}=matchAttributes(content,doc)
   const stage=phases.reduce((s,[,ok,bad])=>s+(ok.test(content)?1:bad.test(content)?-1:0),0)
-  const target=matched.some(a=>a===attributes[0]||a===attributes[1])&&evidence>=2
-  let adjustment=Math.min(18,evidence*4+(target?5:0))+Math.min(10,stage*9)+(transfer?.(content)||0)
+  const target=local||stage>0&&evidence>0
+  let adjustment=evidence+Math.max(-5,Math.min(10,stage*9))+(transfer?.(content)||0)
+  if(acts.some(a=>a.confirmedDeath))adjustment-=10
   if(complete.test(q)&&future.test(content)&&!complete.test(content)&&!future.test(q))adjustment-=10
-  const detailBonus=(askQuote&&/[“「『"]/.test(content)?(patternQuote&&/承诺|约定|答应|明日|一定|我会/.test(content)?24:18):0)+(askNumber&&/[0-9一二三四五六七八九十百千]/.test(content)?12:0)
   let note=''
   if(!historical)for(const [name,value] of objects){
    if(!doc.includes(clean(name)))continue
@@ -145,11 +167,11 @@ export function analyse(lex,tokenize,index,clean,weight,extra,common=true){
   const background=!!bg&&hits.length>0&&hits.every(w=>bg.includes(w))&&!stage&&!evidence
   if(background||incidental)adjustment-=9
   const priority=(/约定|承诺|答应|救命|背叛|和解|相认|决裂|结盟|结识|初遇|托付|恩情|认错/.test(doc)?8:0)+names.filter(n=>doc.includes(clean(n))).length*3
-  return {support,clues,adjustment,detailBonus,note,priority,represented:sparse&&known.size>0&&[...known].some(s=>s.includes(norm(content))),target:target||stage>0&&evidence>0}
+  return {support,clues,adjustment,...speech,acts,actStrength,note,priority,represented:sparse&&known.size>0&&[...known].some(s=>s.includes(norm(content))),target,stage,attributePoints:evidence}
  }
  const exact=askQuote||askNumber||/[“「『"][^”」』"\n]{4,}[”」』"]/.test(text)
  const entities=terms.filter(t=>index.has(t)&&importance(t)>.6)
  const intent=exact?[.94,1,1,1.20]:entities.length?[.98,1.18,.96,1.1]:
   /回忆|心中|后悔|依稀|隐约|模糊|觉得|难过|懊悔|过意不去|想起/.test(text)?[1.06,.92,1.16,.91]:[1,1,1,1]
- return {text,sparse,terms,quality,importance,independent,intent,topics:topics.map(x=>x.t),inspect}
+ return {text,sparse,terms,quality,weak,importance,independent,overlaps,intent,topics:topics.map(x=>x.t),inspect}
 }

@@ -21,7 +21,7 @@ function cosine(a,b){
  for(let i=0;i<a.length;i++){aa+=a[i]*a[i];bb+=b[i]*b[i];ab+=a[i]*b[i]}
  return ab/Math.sqrt(aa*bb)||0
 }
-function engine(texts,tokenize,index){
+function engine(texts,tokenize,index,origins){
  const df=new Map(),docs=texts.map(t=>{
   const tokens=tokenize(t), map=new Map()
   for(const w of tokens){
@@ -34,12 +34,15 @@ function engine(texts,tokenize,index){
  const avg=docs.reduce((s,d)=>s+d.n,0)/docs.length||1
  const idf=w=>Math.log(1+(docs.length-(df.get(w)||0)+.5)/((df.get(w)||0)+.5))
  return (query)=>docs.map(({n,map})=>{
-  let sum=0
+  const votes=new Map()
   for(const [w,f] of query){
    const tf=map.get(w)
-   if(tf)sum+=f*idf(w)*tf*2.2/(tf+1.2*(.25+.75*n/avg))
+   if(!tf)continue
+   const key=origins.get(w)||w
+   const value=f*idf(w)*tf*2.2/(tf+1.2*(.25+.75*n/avg))
+   votes.set(key,Math.max(votes.get(key)||0,value))
   }
-  return sum
+  return [...votes.values()].reduce((a,b)=>a+b,0)
  })
 }
 function numDate(row){
@@ -54,10 +57,10 @@ function structure(row,q,resolve,weight){
  for(const [key,...v] of row.tags){
   const subj=key==='人物'?v[0]:v.length>1?v[0]:''
   const values=key==='人物'?[v[0]]:v.at(-1).split(/[,，]/)
-  const bound=subj&&q.includes(resolve(subj))
+  const bound=subj&&q.includes(clean(resolve(subj)))
   for(const t of values){
    const value=resolve(t)
-   if(t&&q.includes(value)&&!seen.has(value)){
+   if(t&&q.includes(clean(value))&&!seen.has(value)){
     seen.add(value)
     const factor=key==='人物'?({'提及':.35,'次要':.6}[v.at(-1)]||1):subj&&!bound?.4:1
     hit+=(importance[key]||4)*factor*weight(resolve(t))
@@ -97,24 +100,57 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   }
   return out.concat(words(s.slice(last)))
  }
- const bm=[0,1].map(k=>engine(texts.map(t=>t[k]),t=>tokenize(t,true),index))
+ const origins=new Map()
  const specific=!!focus, namesOnly=people.length&&!specific
- const lookupText=question(q)
+ const lookupText=clean(question(q))
  const parts=lex.parts||[], extra=namesOnly?[]:expansions(question(focus||q),lex.layers||[],opts.common!==false).filter(x=>!stop.test(x.from)&&!stop.test(x.to))
- const {sparse,terms,quality,topics,inspect,intent:queryIntent,importance:context,independent}=analyse(lex,tokenize,index,clean,weight,extra,opts.common!==false)
- const uniqueTerms=independent(terms)
- const qs=new Map(uniq(tokenize(lookupText)).filter(w=>!stop.test(w)).sort((a,b)=>quality(b)-quality(a)).slice(0,384).map(t=>[t,namesOnly?1:weight(t)*quality(t)]))
- for(const x of extra)for(const w of tokenize(x.to))if(!qs.has(w))qs.set(w,x.factor*weight(w)*context(x.from))
+ const {sparse,terms,quality,weak:weakTerm,topics,inspect,intent:queryIntent,importance:context,independent,overlaps}=analyse(lex,tokenize,index,clean,weight,extra,opts.common!==false)
+ const uniqueTerms=independent(terms.filter(w=>!weakTerm(w)))
+ const qs=new Map()
+ // Each source can cast one BM25 vote per channel, including overlapping
+ // segments, spelling variants and all one-hop expansions.
+ const source=w=>uniqueTerms.find(t=>overlaps(w,t))||w
+ for(const w of uniq([...tokenize(lookupText),...terms]).filter(w=>!stop.test(w)).sort((a,b)=>quality(b)-quality(a)).slice(0,384)){
+  const key=index.has(w)?w:source(w)
+  origins.set(w,key)
+  qs.set(w,namesOnly?1:weight(w)*(weakTerm(w)?.05:quality(w)))
+ }
+ const variants=extra.filter(x=>!weakTerm(x.from)&&!weakTerm(x.to)&&index.get(x.to)?.kind!=='人物').map(x=>({...x,origin:source(x.from)}))
+ for(const x of variants)for(const w of [x.to,...tokenize(x.to)])if(!qs.has(w)&&!weakTerm(w)){
+  origins.set(w,x.origin)
+  qs.set(w,x.factor*weight(w)*context(x.from)*(w===x.to?1:.25))
+ }
+ const long=[...qs.keys()].filter(w=>w.length>2&&!index.has(w)&&/[\u3400-\u9fff]/.test(w))
+ const bm=[0,1].map(k=>engine(texts.map(t=>t[k]),t=>{
+  const tokens=tokenize(t,true)
+  if(long.length){
+   const doc=clean(t)
+   for(const w of long)if(doc.includes(w)&&!tokens.includes(w))tokens.push(w)
+  }
+  return tokens
+ },index,origins))
  const features=rows.map((r,i)=>{
   const f=structure(r,lookupText,resolve,namesOnly?()=>1:t=>weight(t)*context(clean(t)))
   const doc=clean(texts[i].join(' '))
-  const hits=independent(terms.filter(w=>doc.includes(w)))
-  const related=extra.filter(x=>weight(x.to)>0&&doc.includes(clean(x.to))).map(x=>({...x,factor:x.factor*context(x.from)}))
+  const matched=terms.filter(w=>doc.includes(w))
+  const weakHits=matched.filter(weakTerm)
+  const hits=independent(matched.filter(w=>!weakTerm(w)))
+  const grouped=new Map()
+  for(const x of variants){
+   if(!weight(x.to)||!doc.includes(clean(x.to))||hits.some(w=>origins.get(w)===x.origin))continue
+   const factor=x.factor*context(x.from)
+   if(!grouped.has(x.origin)||grouped.get(x.origin).factor<factor)grouped.set(x.origin,{...x,factor})
+  }
+  const related=[...grouped.values()]
   const v=vectors[r.id]?.[1],semantic=fv?cosine(v,fv):null
   const named=people.some(t=>doc.includes(clean(t.name)))
-  const local=inspect(texts[i][1],doc,hits,related)
-  const personOnly=specific&&!local.target&&!local.clues.length&&!hits.some(w=>quality(w)>.45)&&!related.length&&!f.evidence.some(x=>!x.startsWith('人物 '))
-  return {...f,...local,hits,related:related.map(x=>x.to),expansion:Math.max(0,...related.map(x=>x.factor)),named,semantic,personOnly}
+  const body=clean(texts[i][1])
+  const tagOnly=hits.length>0&&hits.every(w=>!body.includes(w)&&!index.has(w))
+  const local=inspect(texts[i][1],doc,hits,related,!!r.parent)
+  const anchored=local.target||local.clues.length||local.actStrength||local.quoteMatch?.kind||
+   hits.some(w=>quality(w)>.45)||f.evidence.some(x=>!x.startsWith('人物 ')&&!weakTerm(x.slice(x.indexOf(' ')+1)))
+  const personOnly=!anchored&&!related.length&&!namesOnly
+  return {...f,...local,hits,weakHits,tagOnly,related:related.map(x=>x.to),expansion:Math.max(0,...related.map(x=>x.factor)),named,semantic,personOnly}
  })
  const indexed=performance.now()
  const channels=[0,1].map(k=>rows.map(r=>vectors[r.id]?.[k]))
@@ -128,24 +164,32 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   if(first)({stats,effective}=model)
   return rows.map((row,i)=>{
    const f=features[i],{hits,named,m,personOnly}=f
-   const qualityHit=hits.reduce((n,t)=>Math.max(n,quality(t)),0)
-   const support=hits.reduce((n,t)=>n+Math.min(1,quality(t)),0)
+   const strongHits=hits.filter(t=>quality(t)>.45)
+   const qualityHit=strongHits.reduce((n,t)=>Math.max(n,quality(t)),0)
+   const support=strongHits.reduce((n,t)=>n+Math.min(1,quality(t)),0)
    const coverage=Math.min(1,support/Math.max(1,uniqueTerms.length))
    const result=model.score(i,row.parent?'D':'E',coverage)
    const {base,actual:w,consensus,lexical,strong}=result
-   const strength=lexical?Math.max(f.expansion*.72,Math.min(.78,(.40+.065*Math.max(0,support-1)+.19*coverage)*Math.min(1,qualityHit))):0
    const configured=basis[row.parent?'D':'E']
-   const clueStrength=f.clues.length&&(configured[1]||configured[3]||strong>.12) ? .36 : 0
-   const tag=lexical ? .30*m : 0
-   const boost=Math.max(strength,tag,clueStrength,namesOnly&&named&&w.some(Boolean)?.54:0)
-   const signal=!!(lexical||boost||result.semanticPeak>.015||f.target&&(w[1]||w[3]))
-   // Stand-alone semantic evidence sets a floor, never a second additive boost.
-   const semanticFloor=Math.min(87,Math.max(0,(strong-.19)*107))
-   const weak=personOnly&&strong<.12
-   const localGain=f.adjustment+(row.parent?f.detailBonus:0)+(f.target?12:0)
-   const adjusted=Math.max(semanticFloor,base+(100-base)*boost)+consensus+localGain
+   const keyword=!!(configured[1]||configured[3])
+   const linguistic=keyword||strong>.12
+   const expLimit=strong>=.56?20:strongHits.length?16:f.related.length>1?10:4
+   const expansionGain=lexical?Math.min(expLimit,(100-base)*f.expansion*.72):0
+   const exact=lexical?Math.min(.75,(.38+.06*Math.max(0,support-1)+.17*coverage)*Math.min(1,qualityHit)*(f.tagOnly?.48:1)):0
+   const contextual=linguistic?Math.max(f.clues.length?.36:0,f.actStrength*.60,f.quoteMatch?.kind?.39:0):0
+   const tag=lexical&&!personOnly?.30*m:0
+   const gain=Math.max((100-base)*Math.max(exact,contextual,tag,namesOnly&&named&&w.some(Boolean)?.54:0),expansionGain)
+   const signal=!!(lexical||gain||result.semanticPeak>.015||f.target&&keyword)
+   // Semantic evidence can qualify independently. Compress the top end
+   // without making dual routes count as two independent observations.
+   const semanticFloor=65*Math.tanh(Math.max(0,strong-.18)*2.05)
+   const weak=personOnly&&strong<=.015
+   const grounded=!personOnly||namesOnly
+   const trusted=grounded?base:65*Math.tanh(base/65)*Math.min(1,strong/.42)
+   const localGain=f.adjustment+(row.parent?f.detailBonus:0)+(f.target?10:0)
+   const adjusted=Math.max(semanticFloor,trusted+gain)+consensus+localGain
    const direct=weak||sparse||!signal?0:Math.min(100,Math.max(0,adjusted))
-   return {i,id:row.id,...f,...result,weak,boost,semanticFloor,consensus,direct,graph:0,prf:0}
+   return {i,id:row.id,...f,...result,weak,gain,trusted,expansionGain,semanticFloor,consensus,direct,graph:0,prf:0}
   })
  }
  const first=rank(qs,[qv,qv],true),ranked=performance.now()
@@ -205,7 +249,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   const w=feedback.map((x,i)=>(x.direct/100)**2/Math.log2(2+i))
   const total=w.reduce((s,v)=>s+v,0)
   feedback.forEach((x,i)=>{
-   for(const word of uniq(tokenize(texts[x.i].join(' '))))if(!stop.test(word)&&!qs.has(word)&&weight(word)>.4)feedbackTerms.set(word,(feedbackTerms.get(word)||0)+w[i]/total)
+   for(const word of uniq(tokenize(texts[x.i].join(' '))))if(!stop.test(word)&&!weakTerm(word)&&!qs.has(word)&&weight(word)>.4)feedbackTerms.set(word,(feedbackTerms.get(word)||0)+w[i]/total)
   })
   expanded=[...feedbackTerms].sort((a,b)=>b[1]-a[1]).slice(0,12)
   const newQ=new Map([...qs].map(([t])=>[t,(1-mix)*qs.get(t)]))
@@ -234,20 +278,31 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
  for(const s of first){
   const r=rows[s.i],e=events.get(r.parent)
   if(!e||sparse)continue
-  // A precise quote or number may be found through its parent.
-  if(s.detailBonus&&e.direct>=(opts.min??42)&&!s.penalty&&effective.D.some(Boolean)){
-   const inherited=Math.min(95,e.direct*.72+s.detailBonus)
+  // Context-only quotes need an admitted parent. Store the independent
+  // score separately so an inherited vote can never enter standalone.
+  s.independentScore=s.direct>0?s.score:0
+  if(s.detailBonus>0&&!s.quoteConflict&&e.direct>=(opts.min??42)&&!s.penalty&&effective.D.some(Boolean)){
+   const inherited=Math.min(58,e.direct*.62+s.detailBonus)
    if(inherited>s.score){s.inherited=true;s.score=inherited;s.combined=inherited}
   }
   if(s.score<=0||s.score<(opts.detail??46))continue
-  if(e.direct>=(opts.min??42)&&e.item.content.includes(r.content)&&!/[“”「」0-9]|承诺|约定|答应/.test(r.content)){s.duplicate=true;continue}
+  s.standalone=s.independentScore>0&&s.independentScore>=(opts.detail??46)
+  if(e.direct>=(opts.min??42)&&e.item.content.includes(r.content)&&!/[“”「」0-9]|承诺|约定|答应/.test(r.content)){
+   // Suppress repetition only when the actual summary is in the macro.
+   s.duplicate=true
+   if(s.standalone){
+    e.embedded??=[]
+    if(!e.embedded.some(d=>d.content===r.content))e.embedded.push(Object.assign(s,{content:r.content}))
+   }
+   continue
+  }
   e.phase='direct';e.own=e.direct?e.own:0
   if(!e.details.some(d=>d.content===r.content))e.details.push(Object.assign(s,{content:r.content}))
  }
 
- const {chosen,covered,floor,pool,exclusions,budget}=select(events,opts,full,cosine,vectors,sparse)
+ const {chosen,standalone,covered,floor,pool,exclusions,budget}=select(events,opts,full,cosine,vectors,sparse)
  const order=new Map(rows.map((r,i)=>[r.id,i]))
- const chronological=[...chosen].sort((a,b)=>a.item.floors[0]-b.item.floors[0]||order.get(a.id)-order.get(b.id))
+ const chronological=[...chosen,...standalone].sort((a,b)=>a.item.floors[0]-b.item.floors[0]||order.get(a.id)-order.get(b.id))
  // Undated memories keep their floor slots. Sort the dated slots by story date and clock.
  const stamp=r=>{
   const time=r.tags.find(t=>t[0]==='时间')?.at(-1).match(/(\d{1,2})[:：](\d{2})/)
@@ -257,15 +312,16 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
  let cursor=0
  chronological.forEach((e,i)=>{if(numDate(e.item))chronological[i]=dated[cursor++]})
  const selected=new Set(chosen.flatMap(c=>[c.id,...c.details.map(d=>d.id)]))
+ const independentIds=new Set(standalone.flatMap(c=>c.details.map(d=>d.id)))
  const candidateScore=s=>events.get(s.id)?.final??s.final??s.score
  const candidates=first.filter(s=>s.score>0||s.graph||s.named||selected.has(s.id)).sort((a,b)=>candidateScore(b)-candidateScore(a))
  const scoresByChannel=candidates.slice(0,100).map(s=>{
   const row=rows[s.i],parent=events.get(row.parent||s.id)
-  const reason=selected.has(s.id)?'入选':!row.parent?parent?.reason:exclusions.get(s.id)||(s.duplicate?'事件正文已包含':s.weak&&!s.inherited?'缺少事件依据':s.score<(opts.detail??46)?'低于细节阈值':!parent?.out?'所属事件落选':'同事件细节重复')
+  const reason=independentIds.has(s.id)?'独立入选':selected.has(s.id)?'入选':!row.parent?parent?.reason:exclusions.get(s.id)||(s.duplicate&&parent?.out?'事件正文已包含':s.weak&&!s.inherited?'缺少事件依据':s.score<(opts.detail??46)?'低于细节阈值':!parent?.out?'所属事件落选':'同事件细节重复')
   const item=row.parent?s:parent
   return {...s,combined:item.combined,final:item.final??s.score,proofScore:item.proofScore,detailGain:item.detailGain,coverageBonus:item.coverageBonus,deduction:item.deduction,reason,content:row.content.slice(0,120),parent:row.parent}
  })
  const paths=Object.fromEntries(uniq([...chosen,...pool.slice(0,100),...scoresByChannel].flatMap(x=>x.path||[])).map(id=>[id,rows[order.get(id)]?.content.slice(0,32)]))
  const times={分词与索引:indexed-began,四路检索:ranked-indexed,扩散与筛选:performance.now()-ranked}
- return {query,focus:lex.vectorFocus??focus,parts,topics,budget,people:people.map(x=>x.name),extra,paths,effective,times,floor,dual:!!fv,stats,expanded,candidateCount:candidates.length,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,skipped:pool.slice(0,100),yaml:chosen.length?yaml(chronological.map(c=>c.out)):'',channels:scoresByChannel}
+ return {query,focus:lex.vectorFocus??focus,parts,topics,budget,people:people.map(x=>x.name),extra,paths,effective,times,floor,dual:!!fv,stats,expanded,candidateCount:candidates.length,feedback:feedback.map(f=>f.id),coverage:covered.size,chosen,standalone,skipped:pool.slice(0,100),yaml:chronological.length?yaml(chronological.map(c=>c.out)):'',channels:scoresByChannel}
 }

@@ -9,7 +9,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.17'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.18'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -1430,7 +1430,7 @@ export async function rpc(root,b,admin){
    const embedding=Date.now()-embedStart
    const r=recall({rows:state.rows,query,dict,vectors,qv,fv:opts.dual===false?null:fv,lex,opts,history})
    const bounds=new Map(state.batches.flatMap(b=>b.events.map(id=>[id,[b.start,b.end]])))
-   for(const e of [...r.chosen,...r.skipped])if(e.item.batchSource)e.item.range=bounds.get(e.id)
+   for(const e of [...r.chosen,...r.standalone,...r.skipped])if(e.item.batchSource)e.item.range=bounds.get(e.id)
    r.times.查询向量=embedding
    r.cached=trial;r.vector=!!qv;r.ms=Date.now()-started
    const result={...r,warning,at:Date.now(),table:yaml(state.table),until:state.until,opts}

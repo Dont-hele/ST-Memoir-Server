@@ -34,7 +34,7 @@ function channel(full,focus,lexical,knee,prior){
   return {score,rank,relative:21/(20+rank)*attenuation,
    value:clamp(.82*abs(score)+.18/(1+Math.exp(1-z(score)))+.035*agree)*attenuation,
    semantic:lexical?0:score*attenuation,
-   distinct:peak-score<.04&&spread>=.07,
+   separation:clamp(spread/.15)*clamp(1-(peak-score)/.16),
    trace:lexical?null:{full:full[i],fullRank:a.get(i),focus:focus?.[i],focusRank:b.get(i),attenuation}}
  }
  return {stats,reliability,at}
@@ -68,10 +68,15 @@ export function fusion(columns,knee,history,basis,intent){
    if(s.rank<=3&&s.value>.22&&(j%2===0||coverage>0))agreement++
    if(j%2===0){
     semantic=Math.max(semantic,s.semantic)
-    // A uniform full-query match can be explained by the names alone.
-    const {focus,focusRank}=s.trace
+    // Smoothly discount name-heavy full queries. The independent focus
+    // list still carries a scene even if its full rank fell outside top 100.
+    const {focus,focusRank,full}=s.trace
+    const trust=focus==null?1:Math.max(
+     clamp((focus-.12)/.35)*(.85+.15*s.separation),
+     clamp((full-.75)/.2)*clamp((focus+.1)*10))
+    s.trace.trust=trust
     if(focusRank)strong=Math.max(strong,focus*(focus>=knee?1:(focus/knee)**2))
-    if(focus==null||focus>=0&&(s.distinct||s.semantic>.8))strong=Math.max(strong,s.semantic)
+    strong=Math.max(strong,s.semantic*trust)
    }
   }
   const base=100*absolute*(.75+.25*relative)
