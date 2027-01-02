@@ -152,6 +152,10 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   const personOnly=!anchored&&!related.length&&!namesOnly
   return {...f,...local,hits,weakHits,tagOnly,related:related.map(x=>x.to),expansion:Math.max(0,...related.map(x=>x.factor)),named,semantic,personOnly}
  })
+ // If another scene has concrete evidence, a detail supported only by
+ // diffuse semantic similarity must stand on its own. Keep high-confidence
+ // paraphrases and queries with no lexical anchors fully eligible.
+ const anchoredScene=features.some(f=>!f.personOnly)
  const indexed=performance.now()
  const channels=[0,1].map(k=>rows.map(r=>vectors[r.id]?.[k]))
  const focusScores=channels.map((col,k)=>specific&&fv?col.map((v,i)=>k?features[i].semantic:cosine(v,fv)):null)
@@ -187,9 +191,11 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
    const grounded=!personOnly||namesOnly
    const trusted=grounded?base:65*Math.tanh(base/65)*Math.min(1,strong/.42)
    const localGain=f.adjustment+(row.parent?f.detailBonus:0)+(f.target?10:0)
-   const adjusted=Math.max(semanticFloor,trusted+gain)+consensus+localGain
+   const detailDiscount=row.parent&&personOnly&&anchoredScene&&keyword
+    ?Math.min(16,Math.max(0,(.82-strong)*100)):0
+   const adjusted=Math.max(semanticFloor,trusted+gain)+consensus+localGain-detailDiscount
    const direct=weak||sparse||!signal?0:Math.min(100,Math.max(0,adjusted))
-   return {i,id:row.id,...f,...result,weak,gain,trusted,expansionGain,semanticFloor,consensus,direct,graph:0,prf:0}
+   return {i,id:row.id,...f,...result,detailDiscount,weak,gain,trusted,expansionGain,semanticFloor,consensus,direct,graph:0,prf:0}
   })
  }
  const first=rank(qs,[qv,qv],true),ranked=performance.now()
@@ -221,6 +227,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   }
  }
  for(const ids of concepts.values())if(ids.size<=12)for(const a of ids)for(const b of ids)link(a,b,.55)
+ const browse=/^(?:回顾|回忆|想起|回想|追忆)?(?:往日|往事|过去|从前|曾经|以往|过去的事|以前的事|共同经历|旧事|全部经历|所有往事)[。！？?]*$/.test(question(focus||q).trim())
  const full=/完整经过|来龙去脉|从头到尾/.test(q)
  if(opts.graph!==false)for(const s of sorted.slice(0,15)){
   if(s.direct<60)break
@@ -273,7 +280,7 @@ export function recall({rows,query,dict='',vectors={},qv,fv,lex=prepareLex(rows,
   if(!s.id.startsWith('E'))continue
   const phase=sparse&&s.named&&effective.E.some(Boolean)&&!s.represented&&!s.penalty?'person':!s.direct&&s.graph&&!s.penalty?'graph':'direct'
   const own=phase==='person'?s.priority:phase==='graph'?s.graph:s.score
-  events.set(s.id,{...s,phase,own,score:own,details:[],item:rows[s.i]})
+  events.set(s.id,{...s,phase,own,browse,score:own,details:[],item:rows[s.i]})
  }
  for(const s of first){
   const r=rows[s.i],e=events.get(r.parent)

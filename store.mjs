@@ -9,7 +9,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.18'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.19'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')

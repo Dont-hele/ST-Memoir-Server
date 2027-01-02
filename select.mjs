@@ -138,6 +138,10 @@ export function select(events,opts,full,cosine,vectors,sparse){
     const d=evaluate(c)
     if(c.final<=0)continue
     const backup=phase==='direct'&&c.final<min
+    // A fallback slot is optional. Keep concrete clues and clear semantic
+    // matches even when a user intentionally raises the normal threshold.
+    c.backupBlocked=backup&&!c.browse&&c.personOnly&&!d&&c.final<Math.min(30,min*.75)&&c.strong<.40
+    if(c.backupBlocked)continue
     if(!backup||chosen.length<floor)candidates.push({c,d,backup,score:c.final})
    }
    for(const [c,d] of pending){
@@ -179,6 +183,7 @@ export function select(events,opts,full,cosine,vectors,sparse){
  }
  for(const e of pool){
   if(!e.out&&!e.reason)evaluate(e)
+  if(chosen.length>=floor)e.backupBlocked=false
   delete e.backing
   if(e.out)continue
   if(e.duplicate){e.final=0;e.reason='内容重复';continue}

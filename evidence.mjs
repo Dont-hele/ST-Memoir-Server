@@ -122,3 +122,74 @@ export function attributeMatcher(attrs,all){
   return {value:Math.min(18,4*(plain+strength)+(local?5:0)),local}
  }
 }
+
+// An adjective denotes a comparison, not its subject. Preserve a user-defined
+// entity and any independent object, action or phrase match around it.
+export const modifier=/^(?:(?:更|较|最|更加|比较|格外|稍微|越发|愈发)(?:大|小|多|少|长|短|快|慢|高|低|轻|重|好|坏|强|弱|远|近|早|晚|深|浅|冷|热|美|漂亮|厉害|严重|强烈|明显)(?:些|了|的|一些)?|更加|更为|先前|最初|低声|究竟是|到底是|哪一个)$/
+
+// Query frames describe a goal, an action and a local corroborating signal.
+// A gap can be left by a registered person. Never attach a pronoun to a name.
+const frames=[
+ ['致命威胁',/(?:要|取|夺|索)(?:走|了|掉)?(?:\s+|(?:自己|对方|那人|[他她你我]|此人|本人|其)\s*)的?(?:性命|小命|命)(?!令|运|名|题)|置.{0,8}于死地|谋害|刺杀|暗杀|杀死|杀害|灭口|痛下杀手|致命一击|下死手/,
+  /伏击|发难|突袭|偷袭|暗算|挥砍|刺向|刺入|砍向|猛扑|扑向|杀招|杀局|下手|行刺|勒住|扼住|扣动扳机|开枪|射向|开火|下毒|投毒|劈出/,
+  /杀机|杀意|杀局|杀招|致命|要害|咽喉|脖颈|颈部|心口|心脏|窒息|夺命|死死|剧毒|毙命|性命/],
+ ['施救',/救(?:下|出|回|活)|救.{0,6}一命|脱离险境|死里逃生|捡回.{0,3}命/,
+  /拉住|拽住|护住|抛出|挡住|救出|救起|按压|止血|抢救|拖上|拉上|挡下/,
+  /落水|溺水|沉入|坠落|坠崖|失足|致命|性命|危急|失血|昏迷|呼吸/],
+ ['脱身',/逃走|逃脱|逃出|脱身|挣脱|脱困|摆脱束缚/,
+  /挣断|震断|解开|挣开|挣脱|冲出|逃出|翻越|跳出|撬开|割断|斩断|剪断/,
+  /绳|索|锁|铁链|镣铐|束缚|困住|囚|包围|围堵|牢房|牢笼|追兵/],
+ ['出血',/流(?:了|出|着|过|起了?)?血|出血|见血|渗血|血流|伤口.{0,4}裂开/,
+  /流了?血|出血|见血|血流|血.{0,6}(?:涌|渗|流|滴|染|喷|淌)|(?:涌|渗|流|滴|喷|淌)出.{0,4}血/,
+  /受伤|伤口|旧伤|创口|伤处|裂开|创面|碰到|按住|击中|打中|划破|刺破|割破|伤势|伤痕|伤疤/]
+]
+// A "what did they use" question asks for the tool in the action clause.
+// A later mention of the outcome is still eligible through normal ranking.
+const instrumentQuestion=/(?:用|拿|靠|凭)(?:了|的|的是)?(?:什么|哪种|哪件|哪把|哪样|何种)(?:东西|工具|器具|武器|兵器|物件)?/
+const toolActions=[
+ [/受伤|伤到|弄伤|打伤|勒伤|刺伤|划伤|砍伤|击伤|砸伤|伤了/,/勒住|刺入|刺穿|刺伤|砸中|划破|划伤|击中|击伤|打伤|砍伤|割伤|割破|射中|砸伤|捅伤/],
+ [/打开|开锁|撬开|解锁/,/撬开|打开|开锁|解锁|拧开/],
+ [/切开|切断|剪断|割断|砍断|斩断/,/切开|切断|剪断|割断|砍断|斩断/]
+]
+const denied=/(?:没有|并未|并非|从没|从不|从未|未曾|不想|不曾|无意|不要|不会|不打算|不愿|没想|并不|未能|没能|没有想)(?:再|真的|想|想过|过|去|要|打算|试图|准备|让|他|她|我|自己|还|\s){0,5}$/
+const positive=(s,rx)=>{
+ const m=rx.exec(s)
+ return m&&!denied.test(s.slice(Math.max(0,m.index-16),m.index))?m:null
+}
+export function narrative(text,common){
+ const pieces=text.split(/[，,。！？?!；;\n]+/).map(s=>s.trim()).filter(Boolean).slice(0,80)
+ const later=pieces.findIndex(s=>/后来|随后|之后|结果|然后|接着|为何又|怎么又|再次/.test(s))
+ const backward=later>=0&&pieces.slice(later).some(s=>/最初|起因|源头|怎么受的伤|最早|原先为何/.test(s))
+ const consequence=later>=0&&!backward&&pieces.slice(later).some(s=>/怎么|什么|为何|哪|为什么|如何|谁|怎会|何故/.test(s))
+ const background=t=>consequence&&pieces.indexOf(t)>=0&&pieces.lastIndexOf(t)<later&&
+  !/怎么|什么|谁|如何|哪|为何/.test(t)
+ const active=[]
+ if(common)for(const [name,rx,act,context] of frames){
+  const requested=pieces.filter(s=>positive(s,rx))
+  if(requested.length)active.push({name,requested,act,context})
+ }
+ if(common)for(const [goal,act] of toolActions){
+  const requested=pieces.filter(s=>instrumentQuestion.test(s)&&goal.test(s))
+  if(requested.length)active.push({name:'使用工具',requested,act,tool:true})
+ }
+ const isTopic=t=>active.some(f=>f.requested.includes(t))
+ const inspect=content=>{
+  if(!active.length)return []
+  const matches=[]
+  for(const f of active){
+   // Keep evidence close to the action. An isolated word in another scene
+   // or a denial cannot corroborate the requested event.
+   for(const sentence of content.split(f.tool?/[，,。！？；\n]/:/[。！？；\n]/)){
+    const a=positive(sentence,f.act)
+    if(!a)continue
+    const region=sentence.slice(Math.max(0,a.index-56),a.index)+' '+sentence.slice(a.index+a[0].length,a.index+a[0].length+56)
+    const b=f.tool?positive(sentence.slice(0,a.index),/(?:用|拿起|拿着|凭借|借助)(?!来|于|尽|力|完|不|着|什么|了?几)[^，。！？；\s]{1,32}$/):positive(region,f.context)
+    if(!b)continue
+    matches.push({name:f.name,terms:f.requested,clue:f.name+' · '+a[0]+'、'+b[0]})
+    break
+   }
+  }
+  return matches
+ }
+ return {background,consequence,isTopic,inspect}
+}

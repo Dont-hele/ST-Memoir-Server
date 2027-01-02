@@ -128,7 +128,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.18')
+ assert.equal(r.ver,'0.1.0-alpha.19')
 })
 
 import {createServer} from 'node:http'
@@ -1724,4 +1724,68 @@ test('Alpha 18 suppresses an embedded detail only when its summary actually fits
  assert.equal(r.standalone.length,1)
  assert.equal(r.yaml.match(/渡口暗格/g).length,2)
  assert.equal(r.channels.filter(x=>x.reason==='事件正文已包含').length,1)
+})
+
+test('Alpha 19 ignores unsupported comparisons but preserves the subject and exact wording',()=>{
+ const rows=scenes('二人在街头发生争执。','那天他们忙着包装货物。')
+ rows.push({id:'Dx',parent:'E0',content:'他的劝说激起了更大的怒火。',tags:[],floors:[0]})
+ for(const q of ['哪只箱子更大','哪面镜子大一些，哪只杯子更小']){
+  assert.equal(recall({rows,query:q}).yaml,'')
+ }
+ assert.match(recall({rows,query:'什么激起了更大的怒火？'}).yaml,/劝说/)
+ assert.match(recall({rows,query:'哪句劝说让他更愤怒？'}).yaml,/劝说/)
+})
+test('Alpha 19 infers a hostile attempt from local evidence without naming an actor',()=>{
+ const rows=scenes('沈禾听罢低头笑了。','陆青掏出匕首，猛然扑向对方，刀尖直指咽喉。','陆青低声告诫对方不要冒险。','风雪中，沈禾取出旧琴，约定明天修好琴弦。')
+ for(const query of ['初见时，陆青竟然想要沈禾的命。','这人还打算取我性命。','当年他竟想置她于死地。']){
+  const r=recall({rows,query,opts:{limit:1}})
+  assert.equal(r.chosen[0]?.id,'E1')
+  assert.ok(r.chosen[0].clues.length)
+ }
+ const mixed=recall({rows,query:'初见时这人竟想取我的性命，如今还约定明天修好琴弦。',opts:{limit:2}})
+ assert.deepEqual(new Set(mixed.chosen.map(x=>x.id)),new Set(['E1','E3']))
+ for(const query of ['这天气热得要命','他并不想要我的命','她想保住自己的性命','她还想要他的命令']){
+  assert.ok(!recall({rows,query}).channels.some(x=>x.id==='E1'&&x.clues.length))
+ }
+ assert.ok(!recall({rows,query:'想取我的性命',opts:{common:false}}).channels.some(x=>x.id==='E1'&&x.clues.length))
+})
+test('Alpha 19 separates the requested consequence from a useful precursor',()=>{
+ const rows=scenes('绳索勒住陆青的脖颈，他拼命挣脱。','同伴帮他换药时误碰了旧伤，鲜血随即涌出。','陆青说自己先前受了伤。')
+ const query='他先前被勒伤了。后来为什么又流血了？'
+ const r=recall({rows,query,opts:{limit:2}})
+ assert.deepEqual(r.chosen.map(x=>x.id),['E1','E0'])
+ assert.equal(recall({rows,query:'最初，他是被什么东西勒伤的？',opts:{limit:1}}).chosen[0].id,'E0')
+ assert.equal(recall({rows,query:'他后来为何流了血？',opts:{limit:1}}).chosen[0].id,'E1')
+})
+test('Alpha 19 fallback does not fill unrelated slots from weak similarities',()=>{
+ const rows=scenes('屋檐下挂着纸灯。','清晨推窗。')
+ const vectors=Object.fromEntries(rows.map(x=>[x.id,[[.22,.98],[.21,.98]]]))
+ const r=recall({rows,query:'山顶露营',vectors,qv:[1,0]})
+ assert.equal(r.yaml,'')
+ assert.ok(r.skipped.some(x=>x.backupBlocked))
+ assert.equal(recall({rows,query:'纸灯',opts:{min:100,floor:1}}).chosen[0]?.id,'E0')
+})
+test('Alpha 19 discounts unsupported details but keeps strong semantic paraphrases',()=>{
+ const rows=scenes('沈禾在老宅看见白鹭。','雨夜的回忆。')
+ rows.push({id:'Dx',parent:'E1',content:'他听见树叶沙沙作响。',tags:[],floors:[1]})
+ const run=v=>recall({rows,query:'白鹭',vectors:{Dx:[null,[v,Math.sqrt(1-v*v)]]},qv:[1,0],opts:{limit:1}})
+ assert.ok(run(.59).channels.find(x=>x.id==='Dx').detailDiscount>0)
+ assert.equal(run(.59).standalone.length,0)
+ assert.equal(run(.95).standalone[0].details[0].id,'Dx')
+})
+test('Alpha 19 independent scene evidence also works for rescue and escape, and requires corroboration',()=>{
+ const rows=scenes('船夫抛出一根长绳，拉住落水的少年。','少年割断绳索，翻墙而去。','船夫抛出一张渔网。')
+ for(const [query,id] of [['他如何捡回一条命？','E0'],['他如何脱困？','E1']]){
+  const r=recall({rows,query,opts:{limit:1}})
+  assert.equal(r.chosen[0]?.id,id)
+  assert.ok(!r.channels.find(x=>x.id==='E2')?.clues.length)
+ }
+})
+test('Alpha 19 tool questions prefer direct use and do not join unrelated clauses',()=>{
+ const rows=scenes('他受伤后才发现门被打开。','他用旧铁片撬开门锁。','他用毛巾擦了擦脸，窗子已经打开。')
+ const query='他用什么工具打开门锁？'
+ const r=recall({rows,query,opts:{limit:1}})
+ assert.equal(r.chosen[0].id,'E1')
+ assert.ok(r.chosen[0].clues.some(x=>x.includes('使用工具')))
+ assert.ok(!r.channels.some(x=>x.id==='E2'&&x.clues.length))
 })
