@@ -9,7 +9,7 @@ import {empty,prompts,parse,change,yaml,plotPath,migratePlots} from './protocol.
 import {builtins,validateSequence,renderPlan,testMessages} from './plans.mjs'
 import {recall,vectorText} from './recall.mjs'
 import {limits,thinking,nativeTask,releaseTask,embed,sampling,base,listModels,request} from './providers.mjs'
-const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.19'
+const manualCache=new Map(),locks=new Set(),queued=new Map(),ver='0.1.0-alpha.19.1'
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 function vault(root){
  const file=join(root,'private.key')
@@ -1202,6 +1202,18 @@ export async function rpc(root,b,admin){
    return {ok:true}
   }
   const state=list(db,action==='data'||action==='restoreTable'),len=db.get('hashes',[]).length+state.first-1
+  // The live table and past events have independent lifecycles. Do not
+  // build a query, persist empty scores, or resurrect a stale manual trial.
+  const hasMemory=state.rows.length>0
+  const tableOnly=()=>Object.values(state.table).some(v=>v&&Object.keys(v).length)?yaml(state.table):''
+  if(!hasMemory){
+   manualCache.delete(path)
+   if(action==='record')return null
+   if(['recall','manualRecall','trial'].includes(action))return {
+    noMemory:true,yaml:'',table:tableOnly(),until:state.until,covered:state.covered,
+    vector:false,dual:false,count:0,events:0,details:0,chosen:[],standalone:[],skipped:[],channels:[]
+   }
+  }
   state.manual=[db.get('localDict',''),cfg.dict,...state.dictionary].join('\n')
   if(action==='health')return health(db,state,cfg,groups,b.owned,admin?profile(cfg,'embedding',root):null)
   if(['previewProgress','setProgress','undoProgress'].includes(action)){
@@ -1212,7 +1224,9 @@ export async function rpc(root,b,admin){
   }
   if(action==='sync'&&b.resumeIndex&&admin&&state.rows.length)void build(path,profile(cfg,'embedding',root))
   const summary={first:state.first,until:state.until,covered:state.covered,canUndo:canUndo(db,revision,state.until),revision,len,counts:[state.batches.reduce((n,b)=>n+b.events.length,0),state.batches.reduce((n,b)=>n+b.details,0),Object.keys(state.table.剧情追踪||{}).length],index:db.get('indexStatus','未配置或待构建'),fork:db.get('fork',null)}
-  if(action==='sync'||action==='status')return {...summary,nativeHide:true,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
+  if(action==='sync'||action==='status')return {...summary,hasMemory,
+   ...(!hasMemory&&action==='sync'&&b.forGeneration===true?{tableOnly:tableOnly()}:{}),
+   nativeHide:true,plan:schedule(cfg,state.until,len),policies,rulesVersion,cleanQuery:true,queryWindow:{ai:queryOpts.aiCount,user:queryOpts.userCount}}
   if(action==='applyRedo'||action==='undoRedo'||action==='discardRedo'){
    const result=finishRedo(db,b,state,revision)
    if(admin&&action!=='discardRedo')void build(path,profile(cfg,'embedding',root))

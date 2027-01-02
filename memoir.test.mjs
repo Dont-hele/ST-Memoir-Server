@@ -128,7 +128,7 @@ test('worker bridge and auth-scoped storage',async t=>{
  const req={body:{action:'config'},user:{directories:{root:dir},profile:{admin:true}}}
  let r
  await post(req,{set(){},status(){return this},json(x){r=x}})
- assert.equal(r.ver,'0.1.0-alpha.19')
+ assert.equal(r.ver,'0.1.0-alpha.19.1')
 })
 
 import {createServer} from 'node:http'
@@ -1788,4 +1788,39 @@ test('Alpha 19 tool questions prefer direct use and do not join unrelated clause
  assert.equal(r.chosen[0].id,'E1')
  assert.ok(r.chosen[0].clues.some(x=>x.includes('使用工具')))
  assert.ok(!r.channels.some(x=>x.id==='E2'&&x.clues.length))
+})
+
+test('Empty memory skips every retrieval path until the first summary, even after table updates',async t=>{
+ const call=makeState(t),run=await setup(call)
+ const sync=()=>call('sync',{hashes:['1','2'],forGeneration:true})
+ const first=await sync()
+ assert.equal(first.hasMemory,false)
+ assert.equal(first.tableOnly,'')
+ for(const action of ['recall','manualRecall','trial']){
+  const r=await call(action,{query:'今夜有约吗？'})
+  assert.equal(r.noMemory,true)
+  assert.equal(r.yaml,'')
+  assert.equal(r.vector,false)
+  assert.equal(r.query,undefined)
+  assert.equal(await call('record'),null)
+ }
+ await run('table','<Operations>INSERT|时空>地点|东门</Operations>')
+ const only=await sync()
+ assert.equal(only.hasMemory,false)
+ assert.match(only.tableOnly,/东门/)
+ assert.equal((await call('status')).tableOnly,undefined)
+ const skipped=await call('recall',{query:'东门'})
+ assert.equal(skipped.table,only.tableOnly)
+ assert.equal(await call('record'),null)
+ await run('small',text)
+ const ready=await sync()
+ assert.equal(ready.hasMemory,true)
+ assert.equal(ready.tableOnly,undefined)
+ const r=await call('recall',{query:'木盒'})
+ assert.match(r.yaml,/木盒/)
+ assert.equal((await call('record')).query,'木盒')
+ await call('sync',{hashes:['changed','2']})
+ assert.equal((await call('status')).hasMemory,false)
+ assert.equal(await call('record'),null)
+ assert.equal((await call('recall',{query:'木盒'})).noMemory,true)
 })

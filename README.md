@@ -1,6 +1,10 @@
 # 拾忆 · ST-Memoir-Server
 
-SillyTavern 服务端插件，当前版本 **0.1.0-alpha.19**。本仓库负责 SQLite、模型任务、结果校验与混合召回。[酒馆前端 ST-Memoir](https://github.com/Dont-hele/ST-Memoir) 提供管理面板、生成拦截与两个 YAML 宏。
+SillyTavern 服务端插件，当前版本 **0.1.0-alpha.19.1**。本仓库负责 SQLite、模型任务、结果校验与混合召回。[酒馆前端 ST-Memoir](https://github.com/Dont-hele/ST-Memoir) 提供管理面板、生成拦截与两个 YAML 宏。
+
+## Alpha 19.1 · 空库跳过召回
+
+新聊天还没有事件或细节时，正常同步消息楼层，跳过召回查询清洗、向量请求和检索，不生成空召回记录。已有的当前状态表仍可注入，填表和小总结按原计划运行。第一批记忆写入后，下一次生成自动恢复召回。更新前后端后重启酒馆并刷新页面即可。
 
 ## Alpha 19 · 叙述、追问与保底
 
